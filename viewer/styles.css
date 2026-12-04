@@ -585,8 +585,8 @@ tr.changed > th { color: var(--text); font-weight: 600; }
 .dl-fold:hover span { color: var(--accent); border-color: var(--accent); }
 
 @media (max-width: 900px) {
-  .sidebar { display: none; }
-  #panel { position: fixed; inset: 48px 0 0 auto; width: min(480px, 100vw); }
+  .sidebar, #sidebar-resize { display: none; }
+  #panel { position: fixed; inset: var(--bars, 48px) 0 0 auto; width: min(480px, 100vw); }
 }
 
 /* ------------------------------------------------------------ branch grid */
@@ -805,18 +805,22 @@ tr.changed > th { color: var(--text); font-weight: 600; }
 
 /* ------------------------------------------------------------ panel: resize, full window */
 
-#panel-resize { width: 6px; margin-right: -6px; flex: none; cursor: col-resize; z-index: 3; position: relative; }
-#panel-resize:hover, body.resizing #panel-resize { background: var(--accent-soft); }
+#panel-resize, #sidebar-resize { width: 6px; flex: none; cursor: col-resize; z-index: 3; position: relative; }
+#panel-resize { margin-right: -6px; }
+#sidebar-resize { margin-left: -6px; }
+#panel-resize:hover, #sidebar-resize:hover, .xml-resize:hover { background: var(--accent-soft); }
 body.resizing { cursor: col-resize; user-select: none; }
+body.resizing-y { cursor: row-resize; user-select: none; }
+body.sidebar-hidden .sidebar, body.sidebar-hidden #sidebar-resize { display: none; }
+#sidebar-toggle { display: inline-flex; align-items: center; justify-content: center; }
 #panel { container-type: inline-size; }
 .wide-toggle { width: 28px; padding: 0; }
 .wide-toggle::before { content: "⤢"; font-size: 15px; }
 body.panel-wide .wide-toggle::before { content: "⤡"; }
 body.panel-wide #panel {
-  position: fixed; top: 48px; left: 0; right: 0; bottom: 0; width: auto !important; z-index: 15;
+  position: fixed; top: var(--bars, 48px); left: 0; right: 0; bottom: 0; width: auto !important; z-index: 15;
   border-left: 0; box-shadow: var(--shadow-lg); animation: none;
 }
-body.panel-wide.diff-mode #panel { top: 92px; }
 body.panel-wide #panel-resize { display: none; }
 
 /* DataWeave: the script, Live, and side by side with the output when there is room */
@@ -1034,3 +1038,23 @@ details.endpoint.kind-api > summary { padding-left: 34px; }
 #main .by-base:hover { opacity: .85; }
 .diff-file-head .diff-side { margin-left: 10px; font: 12px var(--sans); }
 .diff-status .diff-side { margin-top: 4px; font-weight: 500; }
+
+/* ------------------------------------------------------------ narrow: the side panel, a small window */
+
+@media (max-width: 900px) {
+  /* the bar wraps: navigation on the first row, the views and their settings below */
+  .topbar, .diffbar { flex-wrap: wrap; height: auto; min-height: 48px; padding-block: 8px; row-gap: 6px; }
+  .topbar::after, .topbar::before { content: ""; order: 9; flex-basis: 100%; }
+  .topbar .seg { order: 10; flex-wrap: wrap; max-width: 100%; }
+  .topbar::before { order: 11; }
+  #colour-wrap, #env-wrap { order: 12; }
+  .topbar .spacer { display: none; }
+  .palette-hint { margin-left: auto; min-width: 0; }
+  .palette-hint > span:first-child { display: none; }
+  /* the file list opens over the canvas */
+  body.sidebar-open .sidebar {
+    display: flex; position: fixed; top: var(--bars, 48px); bottom: 0; left: 0; z-index: 14; width: min(300px, 85vw) !important;
+    box-shadow: var(--shadow-lg); animation: drawer-in .16s var(--ease);
+  }
+}
+@keyframes drawer-in { from { transform: translateX(-12px); opacity: 0; } }

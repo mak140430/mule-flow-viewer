@@ -42,3 +42,11 @@ body.setup { display: block; overflow: auto; }
 .optional { font: 500 11px var(--sans); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 0 6px; }
 .guide-foot { display: flex; align-items: center; gap: 12px; padding: 14px 24px 20px; border-top: 1px solid var(--border); }
 .setup-url { word-break: break-all; font-size: 12px; margin: 4px 0 10px; }
+
+#open-in { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); }
+#open-in button { height: 26px; border: 0; box-shadow: none; background: none; color: var(--muted); border-radius: 7px; }
+#open-in button.active { color: var(--text); background: var(--surface); box-shadow: var(--shadow-sm), 0 0 0 1px var(--border); }
+#open-in + p { margin: 8px 0 0; }
+
+/* the side panel while it gets the page */
+.panel-wait { min-height: 100vh; display: grid; place-items: center; padding: 24px; text-align: center; }

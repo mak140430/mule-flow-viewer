@@ -31,8 +31,8 @@ async function showProblem() {
   const r = data.reply;
   const p = (text) => Object.assign(document.createElement('p'), { textContent: text });
   const button = (text, onclick) => Object.assign(document.createElement('button'), { textContent: text, onclick });
-  // in this tab: the viewer replaces the setup page
-  const here = async () => ({ replace: (await chrome.tabs.getCurrent()).id });
+  // in this tab: the viewer replaces the setup page (in the side panel there is no tab: this page)
+  const here = async () => { const t = await chrome.tabs.getCurrent(); return t ? { replace: t.id } : { self: true }; };
   const retry = button('Try again', async () => openPage(data, await here()));
   box.hidden = false;
   const page = Object.assign(document.createElement('p'), { className: 'muted mono setup-url', textContent: data.link || '' });
@@ -54,6 +54,10 @@ async function showProblem() {
 }
 
 async function settings() {
+  const { openIn } = await chrome.storage.sync.get(DEFAULTS);
+  const mark = (v) => $('open-in').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+  mark(openIn);
+  $('open-in').querySelectorAll('button').forEach((b) => { b.onclick = async () => { await chrome.storage.sync.set({ openIn: b.dataset.v }); mark(b.dataset.v); }; });
   const { tokens = {} } = await chrome.storage.local.get('tokens');
   $('tokens').hidden = !tokens['github.com'];
   $('forget-token').onclick = async () => {

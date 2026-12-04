@@ -27,7 +27,8 @@
     "scripting",
     "nativeMessaging",
     "storage",
-    "contextMenus"
+    "contextMenus",
+    "sidePanel"
   ],
   "host_permissions": [
     "https://dev.azure.com/*",
@@ -37,6 +38,9 @@
     "https://bitbucket.org/*",
     "http://127.0.0.1/*"
   ],
+  "side_panel": {
+    "default_path": "panel.html"
+  },
   "options_page": "setup.html",
   "commands": {
     "_execute_action": {

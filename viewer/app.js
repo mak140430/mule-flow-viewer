@@ -799,24 +799,68 @@ function elementHistory(file) {
   };
 }
 
-function setupPanelResize() {
-  const panel = $('panel');
-  const saved = +prefs.get('panelWidth');
-  if (saved) panel.style.width = `${saved}px`;
-  $('panel-resize').onpointerdown = (e) => {
+/**
+ * A drag handle that sizes `el` along one axis. dir: +1 when dragging right/down makes it bigger, -1 when left/up does.
+ * The size is kept in prefs under `pref`; double-clicking the handle goes back to the stylesheet's size.
+ * collapse(): called (and nothing kept) when dragged below `collapseBelow`.
+ */
+function dragResize(handle, el, { axis = 'x', dir = 1, pref, min, max, collapseBelow = 0, collapse = null }) {
+  const prop = axis === 'x' ? 'width' : 'height';
+  const saved = +prefs.get(pref);
+  if (saved) el.style[prop] = `${saved}px`;
+  handle.ondblclick = () => { el.style[prop] = ''; prefs.set(pref, ''); };
+  handle.onpointerdown = (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
-    const startX = e.clientX;
-    const startW = panel.offsetWidth;
-    document.body.classList.add('resizing');
-    const move = (ev) => { panel.style.width = `${Math.max(320, Math.min(window.innerWidth - 360, startW + startX - ev.clientX))}px`; };
+    const start = axis === 'x' ? e.clientX : e.clientY;
+    const size = axis === 'x' ? el.offsetWidth : el.offsetHeight;
+    let want = size;
+    document.body.classList.add(axis === 'x' ? 'resizing' : 'resizing-y');
+    const move = (ev) => {
+      want = size + dir * ((axis === 'x' ? ev.clientX : ev.clientY) - start);
+      el.style[prop] = `${Math.max(min, Math.min(max(), want))}px`;
+    };
     const up = () => {
       document.removeEventListener('pointermove', move);
-      document.body.classList.remove('resizing');
-      prefs.set('panelWidth', panel.offsetWidth);
+      document.body.classList.remove('resizing', 'resizing-y');
+      // shown again at the size it had before this drag
+      if (collapse && want < collapseBelow) { el.style[prop] = `${size}px`; collapse(); return; }
+      prefs.set(pref, axis === 'x' ? el.offsetWidth : el.offsetHeight);
     };
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up, { once: true });
   };
+}
+
+/** The file list: drag its edge to size it, the button at the top left (or ⌘B) hides and shows it. */
+function setupSidebar() {
+  // narrow (the side panel, a small window): the list opens over the canvas until a flow is picked, and is not kept
+  const narrow = window.matchMedia('(max-width: 900px)');
+  const drawer = (on) => document.body.classList.toggle('sidebar-open', on);
+  $('tree').addEventListener('click', (e) => { if (narrow.matches && e.target.closest('a')) drawer(false); });
+  $('main').addEventListener('pointerdown', () => drawer(false));
+  narrow.addEventListener('change', () => drawer(false));
+  // what fixed panels sit below: the top bar and the comparison bar wrap when narrow
+  const bars = () => document.documentElement.style.setProperty('--bars', `${document.querySelector('.layout').getBoundingClientRect().top}px`);
+  new ResizeObserver(bars).observe(document.querySelector('.topbar'));
+  new ResizeObserver(bars).observe($('diffbar'));
+  const shown = (on) => {
+    document.body.classList.toggle('sidebar-hidden', !on);
+    prefs.set('sidebar', on ? '' : 'hidden');
+    $('sidebar-toggle').title = `${on ? 'Hide' : 'Show'} the file list (⌘B)`;
+  };
+  shown(prefs.get('sidebar') !== 'hidden');
+  $('sidebar-toggle').onclick = () => (narrow.matches ? drawer(!document.body.classList.contains('sidebar-open')) : shown(document.body.classList.contains('sidebar-hidden')));
+  dragResize($('sidebar-resize'), document.querySelector('.sidebar'), {
+    pref: 'sidebarWidth', min: 160, max: () => Math.min(560, window.innerWidth - 420), collapseBelow: 110, collapse: () => shown(false),
+  });
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') { e.preventDefault(); $('sidebar-toggle').click(); }
+  });
+}
+
+function setupPanelResize() {
+  dragResize($('panel-resize'), $('panel'), { dir: -1, pref: 'panelWidth', min: 320, max: () => window.innerWidth - 360 });
 }
 
 function setupXmlPane() {
@@ -824,21 +868,7 @@ function setupXmlPane() {
     prefs.set('xml', xmlShown() ? '0' : '1');
     renderXml(rendered.file, readHash());
   };
-  const pane = $('xml');
-  const saved = +prefs.get('xmlHeight');
-  if (saved) pane.style.height = `${saved}px`;
-  pane.querySelector('.xml-resize').onpointerdown = (e) => {
-    e.preventDefault();
-    const startY = e.clientY;
-    const startH = pane.offsetHeight;
-    const move = (ev) => { pane.style.height = `${Math.max(80, Math.min(window.innerHeight - 160, startH + startY - ev.clientY))}px`; };
-    const up = () => {
-      document.removeEventListener('pointermove', move);
-      prefs.set('xmlHeight', pane.offsetHeight);
-    };
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up, { once: true });
-  };
+  dragResize($('xml').querySelector('.xml-resize'), $('xml'), { axis: 'y', dir: -1, pref: 'xmlHeight', min: 80, max: () => window.innerHeight - 160 });
 }
 
 function renderPanel(s) {
@@ -1653,6 +1683,7 @@ async function boot() {
   installTooltips($('main'));
   setupXmlPane();
   setupPanelResize();
+  setupSidebar();
   setupTheme();
   $('palette-open').onclick = showPalette;
   document.addEventListener('keydown', (e) => {
@@ -1730,6 +1761,13 @@ async function helperEngine() {
  */
 async function extensionSession() {
   if (location.protocol !== 'chrome-extension:') return undefined;
+  // in the side panel: another page opened there from the context menu starts again from panel.html
+  const panelWindow = sessionStorage.getItem('mfv.panel');
+  if (panelWindow) {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg?.type === 'panel-target' && String(msg.windowId) === panelWindow) location.replace(chrome.runtime.getURL('panel.html'));
+    });
+  }
   const p = new URLSearchParams(location.hash.slice(1));
   let key = p.get('s');
   let fresh = !!key;

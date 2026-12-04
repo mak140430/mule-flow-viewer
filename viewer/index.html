@@ -9,6 +9,7 @@
 </head>
 <body>
   <header class="topbar">
+    <button id="sidebar-toggle" class="icon-btn" title="Hide the file list (⌘B)"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
     <button id="back" class="icon-btn" title="Back">‹</button>
     <button id="forward" class="icon-btn" title="Forward">›</button>
     <strong id="project-name">Mule Flow Viewer</strong>
@@ -55,11 +56,12 @@
       <input id="search" type="search" placeholder="Find flow or paste a link" autocomplete="off">
       <nav id="tree"></nav>
     </aside>
+    <div id="sidebar-resize" title="Drag to resize, double-click to reset"></div>
     <div class="center">
       <main id="main"><div class="empty-state">Open a Mule project folder to start.</div></main>
-      <div id="xml" hidden><div class="xml-resize" title="Drag to resize"></div></div>
+      <div id="xml" hidden><div class="xml-resize" title="Drag to resize, double-click to reset"></div></div>
     </div>
-    <div id="panel-resize" hidden title="Drag to resize"></div>
+    <div id="panel-resize" hidden title="Drag to resize, double-click to reset"></div>
     <aside id="panel" hidden></aside>
   </div>
   <script type="module" src="app.js"></script>

@@ -4,14 +4,16 @@
 import { readsDirectly } from './src/adapters/remote.js';
 
 export const HOST = 'mule_flow_viewer.helper';
-export const DEFAULTS = { roots: [] };
+// openIn: where the toolbar button opens the viewer, 'tab' or 'panel' (Chrome's side panel, next to the page)
+export const DEFAULTS = { roots: [], openIn: 'tab' };
 
 export const ask = (msg) => chrome.runtime.sendNativeMessage(HOST, msg)
   .catch((e) => ({ ok: false, error: 'no-helper', message: e.message }));
 
 /**
  * page: {url, title, selection}. Opens the viewer, or the setup page when the helper could not serve it.
- * where: {index, openerTabId} for a new tab, or {replace: tabId} to load it in that tab.
+ * where: {index, openerTabId} for a new tab, {replace: tabId} to load it in that tab, {self: true} to load it in this
+ * page (the side panel has no tab), or {urlOnly: true} to only return its URL.
  */
 export async function openPage(page, where = {}) {
   const key = crypto.randomUUID();
@@ -27,6 +29,8 @@ export async function openPage(page, where = {}) {
     await chrome.storage.session.set({ [key]: { ...page, link: page.url, server: reply.ok ? { base: reply.base, token: reply.token } : null, reply } });
   }
   const url = chrome.runtime.getURL(ok ? `viewer/index.html#s=${key}` : `setup.html#s=${key}`);
+  if (where.urlOnly) return url;
+  if (where.self) return location.replace(url);
   if (where.replace != null) return chrome.tabs.update(where.replace, { url });
   return chrome.tabs.create({ url, ...(where.index != null ? { index: where.index } : {}), ...(where.openerTabId != null ? { openerTabId: where.openerTabId } : {}) });
 }

@@ -28,6 +28,11 @@
         </ol>
       </div>
     </section>
+    <section class="setup-card">
+      <h2>The button opens the viewer in</h2>
+      <div id="open-in" class="seg"><button data-v="tab">A new tab</button><button data-v="panel">The side panel</button></div>
+      <p class="muted">The side panel stays next to the page; drag its edge to resize it. Right-click a page for the other one.</p>
+    </section>
     <section id="tokens" class="setup-card" hidden>
       <h2>GitHub token</h2>
       <div class="setup-actions"><span class="muted">Saved in this browser, sent only to api.github.com.</span><button id="forget-token">Remove</button></div>
@@ -73,6 +78,7 @@
       <footer class="guide-foot"><span id="guide-status" class="muted"></span><span class="spacer"></span><button id="guide-done" class="run-button">Done</button></footer>
     </div>
   </div>
+  <script type="module" src="panel-follow.js"></script>
   <script type="module" src="setup.js"></script>
 </body>
 </html>

@@ -36,3 +36,9 @@
 - DataWeave inputs: a `vars.<key>` input must replace that key of the `vars` input (dw_runner.py filters it out
   before `++`). `++` on objects keeps duplicate keys and `vars.<key>` reads the first, so an outline's `"key": null`
   used to hide the value typed for it.
+
+## Side panel (chrome.sidePanel)
+- `sidePanel.open()` only works synchronously inside the click/menu event: after any `await` Chrome throws "may only be called in response to a user gesture". background.js reads the `openIn` setting at worker start and keeps it in memory; a click that wakes a stopped worker still finds it read (tested in Chrome 158).
+- Do not use `setPanelBehavior({ openPanelOnActionClick: true })`: then `action.onClicked` never fires and activeTab is not granted, so the panel cannot see the page's URL on hosts outside host_permissions (github.com, self-hosted).
+- The panel's documents mark themselves with sessionStorage `mfv.panel` (the window id) so a `panel-target` message from the context menu sends them back to panel.html.
+- Tested with Chrome for Testing: Alt+Shift+M via CDP `Input.dispatchKeyEvent` (modifiers 9) runs `_execute_action` like a real click. The test page must be on a host the extension has no permission for (http://localhost:PORT) to prove activeTab works.
