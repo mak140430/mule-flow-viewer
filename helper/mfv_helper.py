@@ -6,11 +6,16 @@ no rules per code host), starts tools/serve.py for the Mule project in it on 127
 answers {base, token}. The server runs on this machine's CPU and memory, outlives this process, and stops itself
 after 30 idle minutes. Messages (JSON, framed as Chrome's native messaging: 4-byte length, little endian):
 
-  {"type": "ping"}                                  -> {ok, version, python, git, dw}
+  {"type": "ping"}                                  -> {ok, version, python, git, dw, claude, codex}
   {"type": "open", "url", "title"?, "text"?, "roots"?: []}   -> {ok, base, token, project, repo} | {ok: false, error, message}
   {"type": "clone", "url", "into"}                  -> {ok, repo} | {ok: false, error, message}
-  {"type": "dw"}                                    -> {ok, base, token}: a server for running DataWeave only (pages the
-                                                       viewer reads from the code host itself)
+  {"type": "dw"}                                    -> {ok, base, token}: a server for running DataWeave and Ask only
+                                                       (pages the viewer reads from the code host itself)
+  {"type": "tools"}                                 -> {ok, features, dw, claude, codex, can}: what the optional
+                                                       features need, installed and signed in or not
+  {"type": "features", "features": {dw, claude, codex}} -> {ok, features}: switch them on or off
+  {"type": "install", "tool": "dw" | "claude" | "codex"} -> {ok, message}: installs it with its maker's installer
+  {"type": "signin", "tool": "claude" | "codex"}    -> {ok}: starts its sign-in, which opens the browser
 
 roots: folders to look for clones in (default: the home folder). With no clone there, the helper makes its own copy
 in ~/.mule-flow-viewer/copies from the repository's remote and serves that ("copy": true). Nothing here reads credentials: cloning and
@@ -20,7 +25,11 @@ import json
 import os
 import re
 import secrets
+import platform
 import shutil
+import signal
+import tempfile
+import zipfile
 import struct
 import subprocess
 import sys
@@ -28,7 +37,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = next((p for p in (os.path.join(HERE, "serve.py"), os.path.join(HERE, "..", "tools", "serve.py")) if os.path.isfile(p)), None)
 STATE = os.path.join(os.path.expanduser("~"), ".mule-flow-viewer")
@@ -38,6 +47,8 @@ SCAN_DEPTH = 5
 IDLE_EXIT = 1800
 CACHE_AGE = 24 * 3600
 FETCH_AGE = 300       # fetch the clone when its last fetch by the helper is older than this
+TOOLS = os.path.join(STATE, "tools")       # what the helper installs itself (the DataWeave CLI without Homebrew)
+FEATURES = ("dw", "claude", "codex")
 
 
 # ------------------------------------------------------------------ native messaging
@@ -60,7 +71,8 @@ def send_message(obj):
 def setup_path():
     """Chrome starts hosts with a bare PATH (no Homebrew, no user bins): add the PATH the installer saw, and the usual places."""
     saved = load_json(os.path.join(STATE, "config.json")).get("path", "")
-    extra = [saved, "/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin"), os.path.expanduser("~/bin")]
+    extra = [saved, os.path.join(TOOLS, "dw", "bin"), "/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin"),
+             os.path.expanduser("~/bin")]
     os.environ["PATH"] = os.pathsep.join([p for p in extra if p] + [os.environ.get("PATH", "")])
 
 
@@ -246,6 +258,144 @@ def mule_project(repo, url):
     return os.path.join(repo, pick) if pick else repo
 
 
+def ai_tools():
+    """Claude Code and Codex, which the viewer's Ask window uses: {claude: version | None, codex: version | None}."""
+    try:
+        sys.path.insert(0, os.path.dirname(SERVE))
+        from ai_runner import tools
+        return tools()
+    except Exception:   # an older serve.py beside it: no Ask
+        return {"claude": None, "codex": None}
+
+
+# ------------------------------------------------------------------ optional features: DataWeave, Claude Code, Codex
+
+def features():
+    saved = load_json(os.path.join(STATE, "config.json")).get("features") or {}
+    return {f: saved.get(f, True) is not False for f in FEATURES}
+
+
+def set_features(changes):
+    path = os.path.join(STATE, "config.json")
+    config = load_json(path)
+    config["features"] = {**features(), **{k: bool(v) for k, v in (changes or {}).items() if k in FEATURES}}
+    os.makedirs(STATE, exist_ok=True)
+    save_json(path, config)
+    return config["features"]
+
+
+def run(cmd, timeout=900):
+    """A command's exit status and the end of what it printed (never on this process's stdout: that is Chrome's)."""
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    out = (r.stdout + "\n" + r.stderr).strip().splitlines()
+    return r.returncode == 0, "\n".join(out[-6:])
+
+
+def ai_finders():
+    sys.path.insert(0, os.path.dirname(SERVE))
+    import ai_runner
+    return ai_runner
+
+
+def tools_status():
+    ai = ai_finders()
+    claude, codex = ai.find_claude(), ai.find_codex()
+    signed_claude = signed_codex = None
+    if claude:
+        ok, out = run([claude, "auth", "status", "--json"], timeout=20)
+        try:
+            signed_claude = bool(json.loads(out[out.index("{"):]).get("loggedIn"))
+        except ValueError:
+            signed_claude = None if not ok else True
+    if codex:
+        ok, out = run([codex, "login", "status"], timeout=20)
+        signed_codex = ok and "not logged in" not in out.lower()
+    dw = tool_version("dw", r"Command Line\s*:\s*V?(\S+)") or tool_version("dw", r"(\d+\.\d+\.\d+)")
+    return {"ok": True, "features": features(),
+            "dw": {"installed": bool(dw), "version": dw},
+            "claude": {"installed": bool(claude), "version": ai.version_of(claude) if claude else None, "signedIn": signed_claude},
+            "codex": {"installed": bool(codex), "version": ai.version_of(codex) if codex else None, "signedIn": signed_codex},
+            "can": {"npm": bool(shutil.which("npm")), "brew": bool(shutil.which("brew"))}}
+
+
+def install_dw(into=None):
+    """The DataWeave CLI from MuleSoft's GitHub releases, unpacked in the helper's own folder (no admin rights)."""
+    into = into or os.path.join(TOOLS, "dw")
+    system, machine = platform.system(), platform.machine().lower()
+    target = {("Darwin", "arm64"): "macos-arm64", ("Linux", "x86_64"): "linux-x86_64", ("Linux", "amd64"): "linux-x86_64",
+              ("Windows", "amd64"): "windows-x86_64", ("Windows", "x86_64"): "windows-x86_64"}.get((system, machine))
+    if not target:
+        if system == "Darwin" and shutil.which("brew"):
+            ok, out = run([shutil.which("brew"), "install", "mulesoft/data-weave/dw"])
+            return {"ok": ok, "message": out}
+        return {"ok": False, "message": f"MuleSoft publishes no DataWeave CLI for {system} {machine}."}
+    with urllib.request.urlopen("https://api.github.com/repos/mulesoft/data-weave-cli/releases/latest", timeout=30) as r:
+        release = json.load(r)
+    asset = next((a for a in release.get("assets", []) if a["name"].startswith("dw-cli-") and a["name"].endswith(f"-{target}.zip")), None)
+    if not asset:
+        return {"ok": False, "message": f"The latest DataWeave CLI release has no {target} download."}
+    with tempfile.TemporaryDirectory() as tmp:
+        zpath = os.path.join(tmp, asset["name"])
+        with urllib.request.urlopen(asset["browser_download_url"], timeout=60) as r, open(zpath, "wb") as f:
+            shutil.copyfileobj(r, f)
+        unpacked = os.path.join(tmp, "dw")
+        with zipfile.ZipFile(zpath) as z:
+            for info in z.infolist():
+                dest = os.path.realpath(os.path.join(unpacked, info.filename))
+                if not dest.startswith(os.path.realpath(unpacked) + os.sep):
+                    return {"ok": False, "message": "The download has a file outside its folder."}
+                z.extract(info, unpacked)
+                mode = info.external_attr >> 16
+                if mode:
+                    os.chmod(dest, mode)
+        exe = "dw.exe" if os.name == "nt" else "dw"
+        found = next((os.path.join(d, exe) for d, _, files in os.walk(unpacked) if exe in files), None)
+        if not found:
+            return {"ok": False, "message": "The download has no dw program."}
+        os.chmod(found, 0o755)
+        shutil.rmtree(into, ignore_errors=True)
+        # bin/ of what was unpacked becomes <into>/bin, wherever the zip put it
+        shutil.move(os.path.dirname(os.path.dirname(found)), into)
+    return {"ok": True, "message": f"DataWeave CLI {release.get('tag_name', '')} in {into}"}
+
+
+def install(tool):
+    if tool == "dw":
+        try:
+            return install_dw()
+        except OSError as e:
+            return {"ok": False, "message": str(e)}
+    if tool == "claude":
+        cmd = (["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"]
+               if os.name == "nt" else ["bash", "-c", "curl -fsSL https://claude.ai/install.sh | bash"])
+    elif tool == "codex":
+        if shutil.which("npm"):
+            cmd = [shutil.which("npm"), "install", "-g", "@openai/codex"]
+        elif sys.platform == "darwin" and shutil.which("brew"):
+            cmd = [shutil.which("brew"), "install", "--cask", "codex"]
+        else:
+            return {"ok": False, "message": "Codex installs with Node.js (npm). Install Node.js first, or the ChatGPT desktop app, which includes Codex."}
+    else:
+        return {"ok": False, "message": f"Nothing to install for {tool!r}."}
+    ok, out = run(cmd)
+    return {"ok": ok, "message": out}
+
+
+def sign_in(tool):
+    """Starts the tool's own sign-in: it opens the browser and finishes there; the setup page sees it in tools."""
+    ai = ai_finders()
+    exe = ai.find_claude() if tool == "claude" else ai.find_codex() if tool == "codex" else None
+    if not exe:
+        return {"ok": False, "message": f"{tool} is not installed."}
+    cmd = [exe, "auth", "login"] if tool == "claude" else [exe, "login"]
+    kwargs = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ servers
 
 def alive(entry):
@@ -257,14 +407,31 @@ def alive(entry):
         return False
 
 
+def server_stamp():
+    """Changes when the helper is updated: a server started from older files is replaced, not reused."""
+    files = [SERVE] + [os.path.join(os.path.dirname(SERVE), f) for f in ("dw_runner.py", "ai_runner.py", "git_push.py")]
+    return "|".join(str(int(os.path.getmtime(f))) for f in files if os.path.isfile(f))
+
+
+def stop_server(entry):
+    try:
+        os.kill(int(entry.get("pid") or 0), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+
 def start_server(project):
-    """A running server for the project (None: DataWeave only): the one started before if it still answers, else a new one."""
+    """A running server for the project (None: DataWeave only): the one started before if it still answers and runs
+    the current files, else a new one."""
     reg_path = os.path.join(STATE, "servers.json")
     reg = load_json(reg_path)
     key = project or "(dataweave)"
     entry = reg.get(key)
+    stamp = server_stamp()
     if entry and alive(entry):
-        return entry
+        if entry.get("stamp") == stamp:
+            return entry
+        stop_server(entry)
     token = secrets.token_urlsafe(24)
     os.makedirs(STATE, exist_ok=True)
     log = open(os.path.join(STATE, "server.log"), "ab")
@@ -281,7 +448,7 @@ def start_server(project):
         ready = json.loads(line)
     except ValueError:
         raise RuntimeError(f"The server did not start; see {os.path.join(STATE, 'server.log')}")
-    entry = {"base": f"http://127.0.0.1:{ready['port']}", "token": token, "pid": ready["pid"]}
+    entry = {"base": f"http://127.0.0.1:{ready['port']}", "token": token, "pid": ready["pid"], "stamp": stamp}
     reg[key] = entry
     save_json(reg_path, reg)
     return entry
@@ -311,7 +478,8 @@ def handle(msg):
     if kind == "ping":
         return {"ok": True, "version": VERSION, "python": sys.version.split()[0],
                 "git": tool_version("git", r"git version (\S+)"),
-                "dw": tool_version("dw", r"Command Line\s*:\s*V?(\S+)") or tool_version("dw", r"(\d+\.\d+\.\d+)")}
+                "dw": tool_version("dw", r"Command Line\s*:\s*V?(\S+)") or tool_version("dw", r"(\d+\.\d+\.\d+)"),
+                **ai_tools()}
     if kind == "open":
         url = msg.get("url") or ""
         roots = [r for r in (msg.get("roots") or []) if isinstance(r, str) and r.strip()] or [os.path.expanduser("~")]
@@ -341,6 +509,14 @@ def handle(msg):
         return {"ok": True, "base": entry["base"], "token": entry["token"]}
     if kind == "clone":
         return clone(msg.get("url") or "", msg.get("into") or "")
+    if kind == "tools":
+        return tools_status()
+    if kind == "features":
+        return {"ok": True, "features": set_features(msg.get("features"))}
+    if kind == "install":
+        return install(msg.get("tool"))
+    if kind == "signin":
+        return sign_in(msg.get("tool"))
     return {"ok": False, "error": "unknown", "message": f"Unknown request {kind!r}"}
 
 
@@ -436,9 +612,21 @@ def own_copy(url):
     stamps_path = os.path.join(STATE, "copies.json")
     stamps = load_json(stamps_path)
     for path, used in list(stamps.items()):
-        if time.time() - used > COPY_AGE:
-            shutil.rmtree(path, ignore_errors=True)
+        if time.time() - used > COPY_AGE or not os.path.isdir(path):
+            # the copy and the folder made for it (copies/<name>-<id>/<name>)
+            shutil.rmtree(os.path.dirname(path) if os.path.dirname(os.path.dirname(path)) == COPIES else path, ignore_errors=True)
             stamps.pop(path)
+    # folders left without a copy in them (one removed by hand, a clone that failed half-way)
+    if os.path.isdir(COPIES):
+        for d in os.listdir(COPIES):
+            full = os.path.join(COPIES, d)
+            if os.path.isdir(full) and not any(os.path.dirname(p) == full for p in stamps):
+                try:
+                    if not os.listdir(full):
+                        os.rmdir(full)
+                except OSError:
+                    pass
+    save_json(stamps_path, stamps)
     hit = best_match(scan([COPIES]), url) if os.path.isdir(COPIES) else None
     new = False
     if not hit:

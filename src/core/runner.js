@@ -98,10 +98,12 @@ export function renderRunner(code, key, ctx, sites = [], { before = null, base =
       e.stopPropagation();
       toPlay.textContent = 'Running the test…';
       try {
-        ctx.openPlayground({ name, source, ...(await withBefore(body ? body.current() : await startingInputs(code, key, ctx, sites))) });
+        ctx.openPlayground({ name, source: source && { ...source, original: code }, ...(await withBefore(body ? body.current() : await startingInputs(code, key, ctx, sites))) });
       } finally { toPlay.textContent = 'Open in playground'; }
     };
   }
+  // no engine to run it: the playground still edits it (and keeps the change), so it is offered alone
+  if (!ctx.engine) return toPlay ? h('div.runner.runner-play-only', toPlay) : null;
   const el = h('details.runner', h('summary', h('span', 'Run'), toPlay));
   el.addEventListener('toggle', () => {
     if (el.open && !body) { body = runnerBody(code, key, ctx, sites); el.append(body); }

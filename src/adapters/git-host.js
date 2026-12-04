@@ -14,6 +14,10 @@
 //   pageBranch(names)            the branch the page's URL names (of these; names may hold slashes), or ''
 //   sibling(name)                -> the host of repository `name` next to this one, or null
 //   repos()                      -> [{name, url}]: the other repositories of the same owner / project (for "used by")
+//   push({branch, from, merge?, changes: [{path, text|null, exists}], message, isNew}) -> {sha}   (optional: writes)
+//                                   one commit on `branch` (new: starts at from; else from is its tip), with the
+//                                   host's API; throws {code: 'token' | 'moved' | 'unsupported', ...}
+//   prUrl(branch, target, title) -> the host's page that opens that pull request (filled in; created there)
 // Commits, trees and blobs never change, so they are kept in Cache Storage: a second look costs no requests.
 
 const HISTORY_PATHS = ['src/main/mule', 'src/main/resources', 'pom.xml'];
@@ -26,6 +30,8 @@ const MAX_TEXTS = 400;
 const join = (dir, p) => (dir && p ? `${dir}/${p}` : dir || p);
 const within = (dir, p) => !dir || p === dir || p.startsWith(`${dir}/`);
 const rel = (dir, p) => (dir ? p.slice(dir.length + 1) : p);
+import { isStableBranch, validBranchName } from '../core/edits.js';
+
 const SHA = /^[0-9a-f]{40}$/i;
 export const isSha = (s) => SHA.test(s || '');
 
@@ -549,6 +555,39 @@ export async function gitHostAdapter(host, { url = '', dataweave = async () => n
     return { commits: b.filter((c) => !inA.has(c.sha)).map((c) => ({ ...c, short: c.sha.slice(0, 7) })) };
   }
 
+  /**
+   * Kept changes (project paths) as one commit on a feature branch, through the host's API: never to a stable
+   * branch, never over commits someone else pushed. -> {ok, sha, branch, pushed} | {ok: false, error, message, ...}
+   */
+  async function pushChanges({ branch, from, merge = null, files, message }) {
+    if (!validBranchName(branch)) return { ok: false, error: 'branch', message: `${branch || 'That'} is not a name git takes for a branch.` };
+    if (isStableBranch(branch, refs.default)) return { ok: false, error: 'stable', message: `${branch} is a stable branch: changes go to a feature branch and reach it by a pull request.` };
+    if (!isSha(from)) return { ok: false, error: 'from', message: 'The commit the changes start from is not known.' };
+    try {
+      // where the branch is now on the host: someone may have pushed since
+      const now = (await host.refs()).branches.find((b) => b.name === branch)?.sha || null;
+      if (now && now !== from) {
+        // where it is now, for the changes to go on top of
+        tips[branch] = now;
+        const known = refs.branches.find((b) => b.name === branch);
+        if (known) known.sha = now; else { refs.branches.push({ name: branch, sha: now, date: '' }); if (!order.includes(branch)) order.push(branch); }
+      }
+      if (now && now !== from) return { ok: false, error: 'moved', message: `${branch} has commits that these changes do not start from (someone pushed to it): push again to put them on top.` };
+      const there = await make(from).ids();
+      const changes = Object.entries(files).map(([p, text]) => ({ path: join(app, p), text, exists: there.has(p) }))
+        .filter((c) => c.text != null || c.exists);
+      if (!changes.length) return { ok: false, error: 'same', message: 'There is nothing to push.' };
+      const { sha } = await host.push({ branch, from, merge, changes, message, isNew: !now });
+      tips[branch] = sha;
+      if (!order.includes(branch)) order.unshift(branch);
+      if (!refs.branches.some((b) => b.name === branch)) refs.branches.push({ name: branch, sha, date: new Date().toISOString() });
+      else refs.branches.find((b) => b.name === branch).sha = sha;
+      return { ok: true, sha, branch, pushed: true };
+    } catch (e) {
+      return { ok: false, error: e.code || 'push', message: e.message, ...(e.code === 'token' ? { site: e.site, tokenUrl: e.tokenUrl, need: e.need } : {}) };
+    }
+  }
+
   function make(rev) {
     let files = null;
     const filesAt = () => (files ??= resolve(rev).then(async (sha) => {
@@ -567,6 +606,7 @@ export async function gitHostAdapter(host, { url = '', dataweave = async () => n
       remote: true,
       pullRequest: pr?.source && pr?.target ? pr : null,
       list: async () => [...(await filesAt()).keys()].sort(),
+      ids: filesAt,   // path -> blob id: the same id is the same text (merge.js reads only what differs)
       read,
       branches: async () => ({ current, default: refs.default, branches: order, tags: refs.tags.map((t) => t.name), tips }),
       history,
@@ -592,6 +632,8 @@ export async function gitHostAdapter(host, { url = '', dataweave = async () => n
       libraryVersions: (g, a) => libs.versions(a),
       at: async (other) => make(other),
       dataweave,
+      push: host.push ? pushChanges : undefined,
+      prUrl: host.prUrl ? async (b, t, title) => host.prUrl(b, t, title) : undefined,
     };
   }
   return make('');

@@ -10,12 +10,13 @@
 </head>
 <body class="setup">
   <main class="setup-main">
-    <header class="setup-head"><img src="icons/icon48.png" alt=""><h1>Mule Flow Viewer</h1><span class="spacer"></span><a id="open-guide">Setup guide</a></header>
+    <header class="setup-head"><img src="icons/icon48.png" alt=""><h1>Mule Flow Viewer</h1><span id="version" class="muted"></span><span class="spacer"></span><button id="update-now" class="update-ready" hidden></button><a id="check-update">Check for updates</a><a id="open-guide">Setup guide</a></header>
     <section id="problem" class="setup-card problem" hidden></section>
     <section class="setup-card">
       <h2>Local helper <span class="optional">optional</span></h2>
-      <p class="muted">Runs DataWeave scripts, and opens repositories on self-hosted servers from your clones. Azure DevOps, GitHub, GitLab and Bitbucket need nothing installed.</p>
+      <p class="muted">One program on this computer for what a browser cannot do: the features below, each optional, and repositories on self-hosted servers, opened from your clones. Azure DevOps, GitHub, GitLab and Bitbucket need nothing installed.</p>
       <div id="helper" class="muted">Checking…</div>
+      <div id="features" class="features" hidden></div>
       <div id="install" hidden>
         <ol>
           <li>Install <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">Python 3.8+</a> and

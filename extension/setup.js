@@ -19,8 +19,64 @@ async function helperStatus() {
   const ok = document.createElement('span');
   ok.className = 'helper-ok';
   ok.textContent = `Running · version ${r.version}`;
-  $('helper').append(ok, ` · Python ${r.python} · git ${r.git || 'NOT FOUND (needed)'} · DataWeave CLI ${r.dw || 'not installed (optional)'}`);
+  $('helper').append(ok, ` · Python ${r.python} · git ${r.git || 'NOT FOUND (needed)'}`);
+  features();
   return true;
+}
+
+// ------------------------------------------------------------------ the helper's optional features
+
+const FEATURES = [
+  { id: 'dw', name: 'DataWeave', what: 'Run scripts, MUnit test inputs and output comparisons', tool: 'the DataWeave CLI' },
+  { id: 'claude', name: 'Claude Code', what: 'Ask about flows with your Claude account', tool: 'Claude Code', signIn: true },
+  { id: 'codex', name: 'Codex', what: 'Ask about flows with your ChatGPT account', tool: 'Codex', signIn: true },
+];
+const el = (tag, props = {}, ...children) => { const e = Object.assign(document.createElement(tag), props); e.append(...children.filter((c) => c != null)); return e; };
+const busy = {};   // feature -> what the helper is doing for it
+
+/** A switch per feature (the helper remembers them), with what each needs: installed, signed in. */
+async function features(again = 0) {
+  const box = $('features');
+  const r = await ask({ type: 'tools' });
+  if (!r.ok) { box.hidden = true; return; }   // an older helper: no switches
+  box.hidden = false;
+  box.replaceChildren(...FEATURES.map((f) => {
+    const t = r[f.id] || {};
+    const on = r.features[f.id];
+    const toggle = el('input', { type: 'checkbox', checked: on, onchange: async () => { await ask({ type: 'features', features: { [f.id]: toggle.checked } }); features(); } });
+    let state;
+    let action = null;
+    if (busy[f.id]) state = el('span', { className: 'muted' }, busy[f.id]);
+    else if (!t.installed) {
+      state = el('span', { className: 'muted' }, 'Not installed');
+      action = el('button', { textContent: 'Install', title: `Installs ${f.tool} with its maker's installer`, onclick: () => install(f) });
+    } else if (f.signIn && t.signedIn === false) {
+      state = el('span', { className: 'feature-warn' }, `${t.version} · not signed in`);
+      action = el('button', { textContent: 'Sign in', title: 'Opens the sign-in page in your browser', onclick: () => signIn(f) });
+    } else state = el('span', { className: 'helper-ok' }, `✓ ${t.version || ''}`);
+    return el('label', { className: `feature${on ? '' : ' off'}` }, toggle,
+      el('span', { className: 'feature-text' }, el('strong', {}, f.name), el('span', { className: 'muted' }, f.what)),
+      state, on ? action : null,
+      busy[`${f.id}:error`] ? el('div', { className: 'feature-error' }, busy[`${f.id}:error`]) : null);
+  }));
+  if (again) setTimeout(() => features(again - 1), 3000);
+}
+
+async function install(f) {
+  busy[f.id] = 'Installing…';
+  delete busy[`${f.id}:error`];
+  features();
+  const r = await ask({ type: 'install', tool: f.id });
+  delete busy[f.id];
+  if (!r.ok) busy[`${f.id}:error`] = r.message || 'Could not install it.';
+  features();
+}
+
+async function signIn(f) {
+  busy[f.id] = 'Finish signing in in the browser tab that opened…';
+  features();
+  await ask({ type: 'signin', tool: f.id });
+  setTimeout(() => { delete busy[f.id]; features(20); }, 4000);   // ticks itself off for a minute
 }
 
 async function showProblem() {
@@ -121,6 +177,33 @@ async function guide() {
   };
 }
 
+// ------------------------------------------------------------------ updates
+
+/** Web Store installs update by themselves within hours; this asks now. A loaded folder (unpacked) never updates. */
+async function updates() {
+  $('version').textContent = `version ${chrome.runtime.getManifest().version}`;
+  const ready = (v) => {
+    $('update-now').hidden = !v;
+    $('update-now').textContent = v ? `Update to ${v} now` : '';
+  };
+  ready((await chrome.storage.session.get('updateReady')).updateReady);
+  chrome.storage.onChanged.addListener((c, area) => { if (area === 'session' && c.updateReady) ready(c.updateReady.newValue); });
+  $('update-now').onclick = () => chrome.runtime.reload();
+  $('check-update').onclick = async () => {
+    const link = $('check-update');
+    link.textContent = 'Checking…';
+    let status;
+    try {
+      ({ status } = await chrome.runtime.requestUpdateCheck());
+    } catch {
+      status = 'unpacked';
+    }
+    link.textContent = { update_available: 'Downloading the update…', no_update: 'Up to date', throttled: 'Checked recently: try later', unpacked: 'Loaded from a folder: install from the Chrome Web Store to get updates' }[status] || status;
+    setTimeout(() => { link.textContent = 'Check for updates'; }, 6000);
+  };
+}
+
+updates();
 $('open-guide').onclick = guide;
 $('recheck').onclick = helperStatus;
 helperStatus();

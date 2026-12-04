@@ -34,9 +34,15 @@ const signIn = (origin) => Object.assign(new Error(`Sign in to Azure DevOps in t
 
 /**
  * loc: azureRepo()'s answer. opts.fetch: the fetch to use (tests); opts.apiOrigin: another server for the same API
- * (tests' stand-in for dev.azure.com).
+ * (tests' stand-in for dev.azure.com); opts.writeTokens: {site: token} given for this browser session, for pushes
+ * the browser's sign-in is not let to make.
  */
-export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), apiOrigin = '', limit = limiter(10), orgRepos } = {}) {
+const ZERO = '0'.repeat(40);
+
+/** The error that asks for a token, for this browser session only (push.js shows the form). */
+export const needToken = (message, site, tokenUrl, need) => Object.assign(new Error(message), { code: 'token', site, tokenUrl, need });
+
+export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), apiOrigin = '', limit = limiter(10), orgRepos, writeTokens = {} } = {}) {
   const fetch = politely(rawFetch);
   const origin = apiOrigin || loc.origin;
   const project = `${origin}/${enc(loc.project)}`;
@@ -65,6 +71,33 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
       token = r.headers.get('x-ms-continuationtoken') || '';
     } while (token);
     return out;
+  }
+
+  // pushes: with the browser's sign-in, else with a token given for this session
+  const site = `azure:${loc.origin}`;
+  const tokenUrl = `${loc.origin}/_usersSettings/tokens`;
+  const NEED = 'a personal access token with Code: Read & write';
+  async function write(url, body) {
+    const pat = writeTokens[site];
+    const r = await limit(() => fetch(`${url}?api-version=7.1`, {
+      method: 'POST', credentials: pat ? 'omit' : 'include', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-TFS-FedAuthRedirect': 'Suppress',
+        ...(pat ? { Authorization: `Basic ${btoa(`:${pat}`)}` } : {}) },
+    }));
+    const json = /json/i.test(r.headers.get('content-type') || '') ? await r.json().catch(() => null) : null;
+    if (r.status === 401 || r.status === 203 || (r.ok && !json)) {
+      throw needToken(pat ? 'Azure DevOps refused the token: it may have expired, or lack Code: Read & write.'
+        : 'Azure DevOps did not take the push with this browser\'s sign-in.', site, tokenUrl, NEED);
+    }
+    if (!r.ok) {
+      const m = json?.message || `Azure DevOps answered ${r.status}`;
+      if (r.status === 409 || /TF401028|TF401035|has been updated|already exists/i.test(m)) {
+        throw Object.assign(new Error('The branch changed on Azure DevOps while pushing: push again to put the changes on top.'), { code: 'moved' });
+      }
+      if (/TF402455|policy|protected/i.test(m)) throw Object.assign(new Error(`Azure DevOps refused the push: ${m}`), { code: 'denied' });
+      throw new Error(m);
+    }
+    return json;
   }
 
   const version = (rev) => ({ 'versionDescriptor.version': rev, 'versionDescriptor.versionType': isSha(rev) ? 'commit' : 'branch' });
@@ -139,6 +172,25 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
       return r.value?.[0]?.commitId || null;
     },
 
+    /** One commit on `branch` (see git-host.js push). */
+    async push({ branch, from, merge, changes, message, isNew }) {
+      const r = await write(`${base}/pushes`, {
+        refUpdates: [{ name: `refs/heads/${branch}`, oldObjectId: isNew ? ZERO : from }],
+        commits: [{
+          comment: message,
+          parents: [from, ...(merge ? [merge] : [])],
+          changes: changes.map((c) => (c.text == null ? { changeType: 'delete', item: { path: `/${c.path}` } } : {
+            changeType: c.exists ? 'edit' : 'add', item: { path: `/${c.path}` }, newContent: { content: c.text, contentType: 'rawtext' },
+          })),
+        }],
+      });
+      const sha = r.commits?.[0]?.commitId || r.refUpdates?.[0]?.newObjectId;
+      if (!sha) throw new Error('Azure DevOps did not say which commit it made.');
+      return { sha };
+    },
+
+    prUrl: (branch, target) => `${loc.origin}/${enc(loc.project)}/_git/${enc(loc.repo)}/pullrequestcreate?sourceRef=${enc(branch)}&targetRef=${enc(target)}`,
+
     async pullRequest() {
       const id = /\/pullrequest\/(\d+)/i.exec(page.pathname)?.[1];
       if (!id) return null;
@@ -151,7 +203,7 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
       orgRepos.list ??= call(`${origin}/_apis/git/repositories`).then((r) => r.value || []).catch(() => []);
       return (await orgRepos.list).filter((r) => !r.isDisabled && r.defaultBranch).map((r) => ({
         name: r.name, url: r.webUrl, defaultBranch: branchName(r.defaultBranch),
-        open: () => azureHost({ ...loc, project: r.project.name, repo: r.name, url: '' }, { fetch: rawFetch, apiOrigin, limit, orgRepos }),
+        open: () => azureHost({ ...loc, project: r.project.name, repo: r.name, url: '' }, { fetch: rawFetch, apiOrigin, limit, orgRepos, writeTokens }),
       }));
     },
 
@@ -164,7 +216,7 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
         const r = (await orgRepos.list).find((x) => x.name.toLowerCase() === name.toLowerCase());
         if (r) found = { project: r.project.name, repo: r.name };
       }
-      return found ? azureHost({ ...loc, ...found, url: '' }, { fetch: rawFetch, apiOrigin, limit, orgRepos }) : null;
+      return found ? azureHost({ ...loc, ...found, url: '' }, { fetch: rawFetch, apiOrigin, limit, orgRepos, writeTokens }) : null;
     },
   };
 }

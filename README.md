@@ -71,6 +71,12 @@ shows).
 - **Scripts and properties:** a transform counts as changed when its `.dwl` file changes, and an element counts as
   changed when a property it reads changes value.
 - **Conflicts:** in a merge preview, elements the other branch changed differently are ringed in red.
+- **Merging:** pick the branch to merge into ("into" in the History bar). Conflicts lists every file both branches changed in the same place, with both sides; choose one, both, or edit it. "After the merge" shows the target as it would be, on the canvas. Choices stay in the browser tab until you push the result to a new branch (see below). **Suggest** asks Claude Code or Codex how to resolve a conflict, with its reason; you use, edit or dismiss it.
+- **Changes from Ask or the Playground:** ask for a change and the answer comes as edits you can **Add to changes**; a script edited in the Playground goes back the same way. On a stable branch (main, develop, qa, prod, release/…) you first pick or name a feature branch: nothing is ever pushed to a stable branch. **Changes** lists them as diffs, copies them as a patch, or shows the branch with them on the canvas. They stay in this browser session until pushed or discarded.
+- **Push and pull request:** **Push** makes one commit of the kept changes (or of a merge result, with both parents) on the feature branch, then **Create pull request** opens your code host's own page for it, filled in. If someone pushed to that branch meanwhile, your changes go on top of theirs; a change to the same lines is refused rather than overwritten.
+  - From a clone (the helper), the commit is made with your own git and credentials. Your working copy is not touched.
+  - From a code host's page, it goes through the host's API with no clone. Azure DevOps uses your sign-in where it allows; otherwise, and on GitHub, GitLab and Bitbucket, it asks for a token with write access. The token is kept for this browser session only and sent only to that host.
+- **Text:** every change of the comparison as text, file by file. Long diffs are built as you scroll and cut to their first 400 lines; the index filters and jumps between files.
 - **Details:** a changed element shows its attribute, script and XML diffs.
 - **This file:** limits the commits to the open file. ▶ replays them one by one.
 - **Release notes:** the comparison as Markdown: flows, scripts, properties, library upgrades and commits.
@@ -155,7 +161,8 @@ With the [local helper](#the-local-helper-optional) and the
 - **Editing:** edit the script or the inputs and run again. **Live** reruns after every change.
 - **Comparisons:** a changed transform runs both versions on the same inputs and compares the outputs.
 - **Playground** in the toolbar is a full page for your own scripts. They can import the project's modules and read
-  its properties.
+  its properties. A script opened from the project can be edited there and added to changes (see above), with or without
+  the DataWeave CLI.
 
 ![The Playground](store/screenshots/5-playground.png)
 
@@ -188,6 +195,7 @@ The helper is a small Python program on your computer that Chrome talks to direc
 - **Running DataWeave** (Run blocks, MUnit inputs, output comparison, the Playground). This uses MuleSoft's
   [DataWeave CLI](https://github.com/mulesoft/data-weave-cli), which runs only as a program, not in a web page.
 - **Self-hosted servers** (GitHub Enterprise, your own GitLab or Bitbucket, others), which it opens from your clones.
+- **Ask** (Claude Code or Codex, if you have them) and pushing from your clone with your own git.
 
 To install it, you need [Python 3.8+](https://www.python.org/downloads/) and [git](https://git-scm.com/downloads).
 Then run, in the unzipped release:
@@ -213,6 +221,8 @@ If you move the folder, run it again. The setup guide (on the extension's option
     decrypted value.
   - Decrypted values go only to the local DataWeave engine.
 - **GitHub token:** it's kept in the extension's storage and sent only to `api.github.com`.
+- **Tokens for pushing:** asked for only when a push needs one, kept in memory for this browser session
+  (`chrome.storage.session`), and sent only to the host it is for.
 - **The helper's server:** it listens on `127.0.0.1` only, with a random token. It refuses other `Host` names and
   stops after 30 idle minutes.
 
@@ -241,6 +251,10 @@ Tests:
 node tools/test_secure.mjs                                   # secure properties against values from Mule's own encrypter
 python3 tools/test_helper.py                                 # clone matching for each code host
 node tools/test_locate_pr.mjs                                # branches and files from page links
+node tools/test_merge.mjs                                    # three-way merge against git merge-file
+node tools/test_edits.mjs                                    # edit blocks, patches (git apply), kept changes onto a moved branch
+python3 tools/test_git_push.py                               # pushing from a clone: guards, modes, merges, working tree untouched
+node tools/test_host_push.mjs <clone>                        # pushing through Azure DevOps (tools/mock_azure.py), GitHub, GitLab, Bitbucket
 node tools/e2e_core.mjs <server> <token> <page url>          # every feature against tools/serve.py
 node tools/e2e_chrome.mjs <chrome> <clones folder> <page url> # the built extension in a throwaway Chrome profile
 ```

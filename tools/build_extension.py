@@ -26,7 +26,8 @@ OUT = os.path.join(ROOT, "dist", "mule-flow-viewer")
 
 EXTENSION = [("extension", ""), ("viewer", "viewer"), ("src", "src"), ("icon-packs", "icon-packs"), ("catalog", "catalog")]
 HELPER = [("helper/mfv_helper.py", "mfv_helper.py"), ("helper/install.py", "install.py"),
-          ("tools/serve.py", "serve.py"), ("tools/dw_runner.py", "dw_runner.py")]
+          ("tools/serve.py", "serve.py"), ("tools/dw_runner.py", "dw_runner.py"),
+          ("tools/ai_runner.py", "ai_runner.py"), ("tools/git_push.py", "git_push.py")]
 SKIP = shutil.ignore_patterns(".DS_Store", "__pycache__", "*.pyc")
 
 README = """Mule Flow Viewer

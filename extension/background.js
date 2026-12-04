@@ -4,6 +4,7 @@
 // Nothing here knows any code host: the page's URL, selection and title are all it sends.
 
 import { openPage, DEFAULTS } from './open.js';
+import { readsDirectly } from './src/adapters/remote.js';
 
 // the setup guide on install, and once after an update that brings a guide not seen yet
 const GUIDE_VERSION = 1;
@@ -87,13 +88,67 @@ const targets = new Map();
 async function panelPage(windowId) {
   const t = targets.get(windowId);
   targets.delete(windowId);
-  const tab = t ? await chrome.tabs.get(t.tabId).catch(() => null) : (await chrome.tabs.query({ active: true, windowId }))[0];
+  const find = async () => (t ? chrome.tabs.get(t.tabId).catch(() => null) : (await chrome.tabs.query({ active: true, windowId }))[0]);
+  let tab = await find();
+  // right after the click Chrome may not show the address yet
+  for (let i = 0; i < 5 && t && !tab?.url; i++) { await new Promise((r) => setTimeout(r, 200)); tab = await find(); }
   // no URL: Chrome did not let the extension see this page (it only may after a click on the button or the menu)
   const url = t?.link || tab?.url || '';
-  if (!url || own(url) || !/^https?:/.test(url)) return { error: url && !own(url) ? 'not-web' : 'no-page' };
+  const ok = url && !own(url) && /^https?:/.test(url);
+  // what the panel shows, so it can follow the tabs (below)
+  await chrome.storage.session.set({ [`panel:${windowId}`]: { repo: ok ? repoKey(url) : null } });
+  if (!ok) return { error: url && !own(url) ? 'not-web' : 'no-page' };
   const page = await pageOf(tab, t?.selection, t?.link);
   return { url: await busy(tab.id, () => openPage(page, { urlOnly: true })) };
 }
+
+/** The repository a code host's page belongs to: Azure DevOps' _git/<name>, GitLab's path before /-/, else owner/name. */
+export function repoKey(url) {
+  try {
+    const u = new URL(url);
+    const path = decodeURIComponent(u.pathname).toLowerCase();
+    const at = /^(.*?\/_git\/[^/]+)/.exec(path) || /^(.*?)\/-\//.exec(path);
+    return u.host.toLowerCase() + (at ? at[1] : path.split('/').slice(0, 3).join('/'));
+  } catch {
+    return url;
+  }
+}
+
+// The open panel follows the window's tabs: another repository in front (switched to, or navigated to) opens there.
+// Chrome shows the extension the address only of the hosts it has access to (Azure DevOps, GitLab, Bitbucket);
+// on other pages the panel stays as it is until the button is clicked.
+const following = new Map();   // windowId -> timer: a tab switch and its loading come as several events
+function follow(windowId) {
+  clearTimeout(following.get(windowId));
+  following.set(windowId, setTimeout(() => followTab(windowId), 350));
+}
+chrome.tabs.onActivated.addListener(({ windowId }) => follow(windowId));
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => { if (tab.active && (change.url || change.status === 'complete')) follow(tab.windowId); });
+
+async function followTab(windowId) {
+  following.delete(windowId);
+  // Chrome gives side panels no window here (-1): any open one; only the window's own panel takes the message
+  const panels = await chrome.runtime.getContexts?.({ contextTypes: ['SIDE_PANEL'] }).catch(() => []);
+  if (!panels?.length) return;
+  const [tab] = await chrome.tabs.query({ active: true, windowId });
+  const url = tab?.url || '';
+  if (!readsDirectly(url)) return;
+  const key = `panel:${windowId}`;
+  const shown = (await chrome.storage.session.get(key))[key];
+  if (shown?.repo === repoKey(url)) return;
+  targets.set(windowId, { tabId: tab.id, selection: '', link: '' });
+  chrome.runtime.sendMessage({ type: 'panel-target', windowId }).catch(() => {});
+}
+
+// ------------------------------------------------------------------ updates
+
+// The Web Store's updates come by themselves; Chrome waits to apply one while the extension's pages are open. Then
+// they offer to restart (viewer and setup page); with none open, it applies at once.
+chrome.runtime.onUpdateAvailable.addListener(async ({ version }) => {
+  const open = await chrome.runtime.getContexts?.({ contextTypes: ['TAB', 'SIDE_PANEL'] }).catch(() => []);
+  if (!open?.length) return chrome.runtime.reload();
+  await chrome.storage.session.set({ updateReady: version });
+});
 
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type !== 'panel-page' || !own(sender.url || '')) return false;
@@ -104,4 +159,5 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 // tests drive it from the service worker
 globalThis.mfvOpen = (page) => openPage(page);
 globalThis.mfvPanelPage = panelPage;
+globalThis.mfvFollowTab = followTab;
 globalThis.mfvClicks = null;   // tests: [] to record what each click knew of the setting

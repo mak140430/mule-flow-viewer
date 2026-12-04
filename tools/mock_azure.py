@@ -2,7 +2,10 @@
 """A stand-in for the part of Azure DevOps' REST API (7.1) that src/adapters/azure-devops.js calls, answered from
 local clones, for tests of the browser-only reader with real Mule projects:
 
-  python3 tools/mock_azure.py --port 0 --org ORG --project PROJECT [--pr ID=source:target] repo-path [repo-path ...]
+  python3 tools/mock_azure.py --port 0 --org ORG --project PROJECT [--pr ID=source:target] [--require-token] repo-path [repo-path ...]
+
+POST .../pushes makes the commit in the clone (refs/heads/<branch>), checking the branch's old tip as Azure DevOps
+does; with --require-token it answers 401 to a push without a Basic token, as when the browser's sign-in is not let to.
 
 Prints {"port"} when ready. The repository name is the folder name; branches are the clone's remote branches (and
 its local ones). Shapes follow what dev.azure.com answers (checked against a public project).
@@ -12,8 +15,12 @@ import http.server
 import json
 import os
 import re
+import os
 import subprocess
+import tempfile
 import urllib.parse
+
+ZERO = "0" * 40
 
 
 def git(repo, *args):
@@ -78,12 +85,67 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.cors()
         self.end_headers()
         self.wfile.write(data)
 
+    def cors(self):
+        # a page on localhost (the viewer's test hook) sends the browser's credentials, as the extension does
+        origin = self.headers.get("Origin")
+        self.send_header("Access-Control-Allow-Origin", origin or "*")
+        if origin:
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Authorization, X-TFS-FedAuthRedirect")
+            self.send_header("Access-Control-Expose-Headers", "x-ms-continuationtoken")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.cors()
+        self.send_header("Access-Control-Allow-Methods", "GET, POST")
+        self.end_headers()
+
     def json(self, obj):
         self.send(200, json.dumps(obj))
+
+    def do_POST(self):
+        url = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(url.path)
+        opts = self.server.opts
+        m = re.match(rf"^/{re.escape(opts.org)}/([^/]+)/_apis/git/repositories/([^/]+)/pushes$", path)
+        if not m or m.group(1) != opts.project or m.group(2) not in self.server.repos:
+            return self.send(404, "{}")
+        if opts.require_token and not (self.headers.get("Authorization") or "").startswith("Basic "):
+            return self.send(401, "", "text/html")
+        repo = self.server.repos[m.group(2)]
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        ref = body["refUpdates"][0]
+        branch = ref["name"][len("refs/heads/"):]
+        now = branches(repo).get(branch)
+        if (now or ZERO) != ref["oldObjectId"]:
+            return self.send(409, json.dumps({"message": f"TF401028: The reference '{ref['name']}' has already been updated by another client."}))
+        commit = body["commits"][0]
+        parents = commit.get("parents") or ([now] if now else [])
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            run = lambda *a, inp=None: subprocess.run(["git", "-C", repo, *a], input=inp, capture_output=True, env=env, check=True).stdout.decode().strip()
+            run("read-tree", parents[0])
+            for c in commit["changes"]:
+                p = c["item"]["path"].lstrip("/")
+                if c["changeType"] == "delete":
+                    run("update-index", "--force-remove", "--", p)
+                else:
+                    exists = subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{parents[0]}:{p}"], capture_output=True).returncode == 0
+                    if exists != (c["changeType"] == "edit"):
+                        return self.send(400, json.dumps({"message": f"TF401174: The item '{p}' cannot be {c['changeType']}ed."}))
+                    blob = run("hash-object", "-w", "--stdin", inp=c["newContent"]["content"].encode())
+                    run("update-index", "--add", "--cacheinfo", f"100644,{blob},{p}")
+            tree = run("write-tree")
+            args = ["-c", "user.name=Mock", "-c", "user.email=mock@example.invalid", "commit-tree", tree]
+            for p in parents:
+                args += ["-p", p]
+            sha = run(*args, "-m", commit["comment"])
+        subprocess.run(["git", "-C", repo, "update-ref", f"refs/heads/{branch}", sha], check=True)
+        return self.send(201, json.dumps({"commits": [{"commitId": sha}], "refUpdates": [{"name": ref["name"], "newObjectId": sha}]}))
 
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
@@ -178,6 +240,7 @@ def main():
     ap.add_argument("--org", required=True)
     ap.add_argument("--project", required=True)
     ap.add_argument("--pr", action="append", default=[])
+    ap.add_argument("--require-token", action="store_true")
     ap.add_argument("repos", nargs="+")
     opts = ap.parse_args()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", opts.port), Handler)

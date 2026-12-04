@@ -72,7 +72,7 @@ def browser_dirs():
 def install(args):
     if sys.version_info < (3, 8):
         sys.exit("Python 3.8 or newer is needed.")
-    for f in ("mfv_helper.py", "serve.py", "dw_runner.py"):
+    for f in ("mfv_helper.py", "serve.py", "dw_runner.py", "ai_runner.py", "git_push.py"):
         if not os.path.isfile(os.path.join(HERE, f)) and not os.path.isfile(os.path.join(HERE, "..", "tools", f)):
             sys.exit(f"{f} is missing next to install.py.")
     path = launcher()

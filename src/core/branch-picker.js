@@ -7,12 +7,12 @@ import { h } from './dom.js';
  * order; first(q, row): true for rows to put first while typing. actions: ['Open', ...]: each row offers the others,
  * clicking a row takes the first. Resolves with {value, action}, or null.
  */
-function picker(anchor, { rows, value, placeholder, empty, cls = '', first = null, actions = null }) {
+function picker(anchor, { rows, value, placeholder, empty, cls = '', first = null, actions = null, title = '', start = '', create = null }) {
   document.querySelector('.branch-pop')?.remove();
   return new Promise((resolve) => {
-    const input = h('input.mono', { type: 'text', placeholder, spellcheck: 'false', autocomplete: 'off' });
+    const input = h('input.mono', { type: 'text', placeholder, spellcheck: 'false', autocomplete: 'off', value: start });
     const list = h('div.branch-list');
-    const pop = h(`div.popover.branch-pop${cls}`, input, list);
+    const pop = h(`div.popover.branch-pop${cls}`, title ? h('div.branch-pop-title', title) : null, input, list);
     let shown = [];
     let active = 0;
     const done = (row, action = actions?.[0]) => { pop.remove(); document.removeEventListener('mousedown', away, true); resolve(row ? { value: row.value, action } : null); };
@@ -23,6 +23,10 @@ function picker(anchor, { rows, value, placeholder, empty, cls = '', first = nul
       // every word somewhere in the row
       shown = rows.filter((r) => words.every((w) => r.text.toLowerCase().includes(w)));
       if (q && first) shown.sort((a, b) => first(q, b) - first(q, a));
+      // what is typed, as a row of its own (a new branch), first
+      const made = create?.(input.value.trim());
+      if (made) shown.unshift(made);
+      else if (create && start && input.value === start) shown = rows;
       if (!q) active = Math.max(0, shown.findIndex((r) => r.value === value));
       active = Math.min(active, Math.max(0, shown.length - 1));
       list.replaceChildren(...shown.slice(0, 300).map((r, i) => h(`div.branch-item${i === active ? '.active' : ''}${r.value === value ? '.picked' : ''}`, {
@@ -46,7 +50,13 @@ function picker(anchor, { rows, value, placeholder, empty, cls = '', first = nul
     document.body.append(pop);
     pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - pop.offsetWidth - 8))}px`;
     render();
+    // no room below (a button at the bottom of the screen): it opens upwards
+    if (r.bottom + 4 + pop.offsetHeight > window.innerHeight - 8 && r.top > window.innerHeight / 2) {
+      pop.style.top = '';
+      pop.style.bottom = `${window.innerHeight - r.top + 4}px`;
+    }
     input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);   // typing goes after "feature/"
     setTimeout(() => document.addEventListener('mousedown', away, true));
   });
 }
@@ -68,6 +78,25 @@ export async function pickBranch(anchor, { branches, current = '', value = '', e
 }
 
 /**
+ * Where changes go when the branch shown is a stable one (main, qa, ...), which they never go to: a new branch (typed;
+ * from: the branch it starts from) or one of `branches` (feature branches). Resolves with {branch, isNew}, or null.
+ */
+export async function pickWorkBranch(anchor, { stable, branches, suggest = 'feature/', valid, exists }) {
+  const rows = branches.map((b) => ({ value: b, text: b, cells: [h('span.branch-item-name', b)] }));
+  const create = (name) => (name && valid(name) && !exists(name) ? {
+    value: name, isNew: true, text: name,
+    cells: [h('span.branch-item-name', name), h('span.muted', `new, from ${stable}`)],
+  } : null);
+  const r = await picker(anchor, {
+    rows, value: '', start: suggest, create, cls: '.work-pop',
+    title: `${stable} is a stable branch: changes go to a feature branch. Type a new one, or pick one.`,
+    placeholder: 'feature/my-change', empty: 'Type a name for a new branch.',
+  });
+  if (!r) return null;
+  return { branch: r.value, isNew: !exists(r.value) };
+}
+
+/**
  * anchor: element to open under; items: [{value, label, sha?, author?, date?}] in the list's order (comparisons first,
  * then commits, newest first); value: the one shown. Typing matches the message, hash, author and date. Resolves with
  * the value, or null.
@@ -82,5 +111,22 @@ export async function pickCommit(anchor, { items, value }) {
       : [h('span.branch-item-name', c.label)],
   }));
   const r = await picker(anchor, { rows, value, placeholder: 'Find a commit: message, hash, author or date', empty: 'No commit matches.', cls: '.commit-pop' });
+  return r?.value ?? null;
+}
+
+/**
+ * anchor: element to open under; paths: the project's files; extra: [{value, label}] rows first (actions such as
+ * "a file from this computer"). Typing matches the path, names that start with it first. Resolves with the value, or null.
+ */
+export async function pickFile(anchor, { paths, extra = [] }) {
+  const rows = [
+    ...extra.map((x) => ({ value: x.value, text: x.label, cells: [h('span.branch-item-name', x.label)] })),
+    ...paths.map((p) => {
+      const cut = p.lastIndexOf('/');
+      return { value: p, text: p, cells: [h('span.branch-item-name', p.slice(cut + 1)), h('span.muted.file-item-dir', p.slice(0, cut))] };
+    }),
+  ];
+  const first = (q, r) => r.value.split('/').pop().toLowerCase().startsWith(q);
+  const r = await picker(anchor, { rows, placeholder: 'Find a file', empty: 'No file matches.', first, cls: '.file-pop' });
   return r?.value ?? null;
 }

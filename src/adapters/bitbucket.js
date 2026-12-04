@@ -4,6 +4,7 @@
 
 import { limiter, politely, limited, keep, kept, isSha, branchIn, segmentsOf } from './git-host.js';
 import { unzip, gitBlobId } from './zip.js';
+import { needToken } from './azure-devops.js';
 
 const enc = encodeURIComponent;
 const RESERVED = new Set(['account', 'dashboard', 'repo', 'snippets', 'site', 'product', 'workspace', 'socialauth']);
@@ -21,8 +22,8 @@ export function bitbucketRepo(url) {
 const signIn = () => Object.assign(new Error('Sign in to Bitbucket in this browser (bitbucket.org), then open the page again.'), { code: 'sign-in' });
 const decoder = new TextDecoder();
 
-/** opts: {fetch, apiOrigin (tests: serves both /!api/2.0 and the zip downloads), limit} */
-export function bitbucketHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), apiOrigin = '', limit = limiter(6) } = {}) {
+/** opts: {fetch, apiOrigin (tests: serves both /!api/2.0 and the zip downloads), limit, writeTokens: {site: token} for this browser session (pushes)} */
+export function bitbucketHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), apiOrigin = '', limit = limiter(6), writeTokens = {} } = {}) {
   const fetch = politely(rawFetch);
   const site = apiOrigin || 'https://bitbucket.org';
   const api = `${site}/!api/2.0`;
@@ -48,6 +49,28 @@ export function bitbucketHost(loc, { fetch: rawFetch = globalThis.fetch.bind(glo
       next = data.next || null;
     }
     return out;
+  }
+
+  // pushes: Bitbucket's API takes writes with a token (the page's sign-in needs its own form token), given for this
+  // browser session: an API token as email:token, or a repository access token
+  const tokenSite = 'bitbucket.org';
+  const tokenUrl = 'https://id.atlassian.com/manage-profile/security/api-tokens';
+  const NEED = 'an API token with write:repository:bitbucket (entered as email:token), or a repository access token with Repositories: Write';
+  async function write(form) {
+    const t = writeTokens[tokenSite];
+    if (!t) throw needToken('Bitbucket takes pushes from here only with a token.', tokenSite, tokenUrl, NEED);
+    const auth = t.includes(':') ? `Basic ${btoa(t)}` : `Bearer ${t}`;
+    const r = await limit(() => fetch(`${base}/src`, { method: 'POST', credentials: 'omit', body: form, headers: { Authorization: auth } }));
+    if (r.status === 401) throw needToken('Bitbucket refused the token (expired, revoked, or without write access).', tokenSite, tokenUrl, NEED);
+    const json = await r.json().catch(() => null);
+    const m = json?.error?.message || '';
+    if (r.status === 403) throw Object.assign(new Error(`Bitbucket refused the push${m ? `: ${m}` : ''}`), { code: 'denied' });
+    if (r.status === 409 || /parent|not the head|moved/i.test(m)) throw Object.assign(new Error('The branch changed on Bitbucket while pushing: push again to put the changes on top.'), { code: 'moved' });
+    if (!r.ok) throw new Error(`Bitbucket answered ${r.status}${m ? `: ${m}` : ''}`);
+    // the new commit is named in where it is
+    const sha = /\/commit\/([0-9a-f]{40})/.exec(r.headers.get('location') || '')?.[1];
+    if (!sha) throw new Error('Bitbucket did not say which commit it made.');
+    return sha;
   }
 
   /** A file's content handed to the cache under its git id. */
@@ -135,6 +158,22 @@ export function bitbucketHost(loc, { fetch: rawFetch = globalThis.fetch.bind(glo
       return (await call(`${base}/merge-base/${a}..${b}`)).hash || null;
     },
 
+    /** One commit on `branch` (see git-host.js push). Bitbucket's src API makes no merge commits. */
+    async push({ branch, from, merge, changes, message }) {
+      if (merge) throw Object.assign(new Error('Bitbucket makes no merge commits from here: push the merge from your clone, or merge in the pull request.'), { code: 'unsupported' });
+      const form = new FormData();
+      form.append('message', message);
+      form.append('branch', branch);
+      form.append('parents', from);
+      for (const c of changes) {
+        if (c.text == null) form.append('files', c.path);
+        else form.append(c.path, new Blob([c.text], { type: 'text/plain' }), c.path.split('/').pop());
+      }
+      return { sha: await write(form) };
+    },
+
+    prUrl: (branch, target) => `https://bitbucket.org/${enc(loc.workspace)}/${enc(loc.repo)}/pull-requests/new?source=${enc(branch)}&dest=${enc(target)}`,
+
     async pullRequest() {
       if (loc.rest[0] !== 'pull-requests' || !/^\d+$/.test(loc.rest[1] || '')) return null;
       const p = await call(`${base}/pullrequests/${loc.rest[1]}`);
@@ -144,14 +183,14 @@ export function bitbucketHost(loc, { fetch: rawFetch = globalThis.fetch.bind(glo
 
     async sibling(name) {
       const r = await call(`${api}/repositories/${enc(loc.workspace)}/${enc(name)}`, { missing: true }).catch(() => null);
-      return r ? bitbucketHost({ ...loc, repo: r.slug || name, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit }) : null;
+      return r ? bitbucketHost({ ...loc, repo: r.slug || name, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit, writeTokens }) : null;
     },
 
     async repos() {
       const list = await call(`${api}/repositories/${enc(loc.workspace)}?pagelen=100`, { all: true });
       return list.map((r) => ({
         name: r.slug, url: r.links?.html?.href || `https://bitbucket.org/${r.full_name}`, defaultBranch: r.mainbranch?.name || '',
-        open: () => bitbucketHost({ ...loc, repo: r.slug, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit }),
+        open: () => bitbucketHost({ ...loc, repo: r.slug, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit, writeTokens }),
       }));
     },
   };

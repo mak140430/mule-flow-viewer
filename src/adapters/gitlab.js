@@ -2,6 +2,7 @@
 // (GitLab's session cookie) like the site's pages do.
 
 import { limiter, politely, limited, branchIn, segmentsOf } from './git-host.js';
+import { needToken } from './azure-devops.js';
 
 const enc = encodeURIComponent;
 const RESERVED = new Set(['explore', 'users', 'dashboard', 'help', 'groups', 'projects', 'search', 'admin', 'profile', '-']);
@@ -20,8 +21,8 @@ export function gitlabRepo(url) {
 
 const signIn = () => Object.assign(new Error('Sign in to GitLab in this browser (gitlab.com), then open the page again.'), { code: 'sign-in' });
 
-/** opts: {fetch, apiOrigin (tests), limit} */
-export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), apiOrigin = '', limit = limiter(8) } = {}) {
+/** opts: {fetch, apiOrigin (tests), limit, writeTokens: {site: token} for this browser session (pushes)} */
+export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), apiOrigin = '', limit = limiter(8), writeTokens = {} } = {}) {
   const fetch = politely(rawFetch);
   const api = `${apiOrigin || loc.origin}/api/v4`;
   const base = `${api}/projects/${enc(loc.path)}`;
@@ -53,7 +54,39 @@ export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
   }
   const subject = (c) => c.title || (c.message || '').split('\n')[0];
 
+  // pushes: GitLab's API takes writes with a token only (the page's sign-in needs its own form token), given for
+  // this browser session
+  const site = `gitlab:${loc.origin}`;
+  const tokenUrl = `${loc.origin}/-/user_settings/personal_access_tokens?name=Mule+Flow+Viewer&scopes=api`;
+  const NEED = 'a personal access token with the api scope';
+  async function write(url, body) {
+    const t = writeTokens[site];
+    if (!t) throw needToken('GitLab takes pushes from here only with a token.', site, tokenUrl, NEED);
+    const r = await limit(() => fetch(url, { method: 'POST', credentials: 'omit', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'PRIVATE-TOKEN': t } }));
+    const json = await r.json().catch(() => null);
+    if (r.status === 401) throw needToken('GitLab refused the token (expired, revoked, or without the api scope).', site, tokenUrl, NEED);
+    const m = typeof json?.message === 'string' ? json.message : json?.message ? JSON.stringify(json.message) : json?.error || '';
+    if (r.status === 403) throw Object.assign(new Error(`GitLab refused the push${m ? `: ${m}` : ''}`), { code: 'denied' });
+    if (!r.ok) throw new Error(`GitLab answered ${r.status}${m ? `: ${m}` : ''}`);
+    return json;
+  }
+
   return {
+    /** One commit on `branch` (see git-host.js push). GitLab's commits API makes no merge commits. */
+    async push({ branch, from, merge, changes, message, isNew }) {
+      if (merge) throw Object.assign(new Error('GitLab makes no merge commits from here: push the merge from your clone, or merge in the merge request.'), { code: 'unsupported' });
+      const r = await write(`${base}/repository/commits`, {
+        branch, commit_message: message, ...(isNew ? { start_sha: from } : {}),
+        actions: changes.map((c) => (c.text == null ? { action: 'delete', file_path: c.path }
+          : { action: c.exists ? 'update' : 'create', file_path: c.path, content: c.text })),
+      });
+      return { sha: r.id };
+    },
+
+    prUrl: (branch, target, title = '') => `${loc.origin}/${loc.path}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${enc(branch)}`
+      + `&merge_request%5Btarget_branch%5D=${enc(target)}${title ? `&merge_request%5Btitle%5D=${enc(title)}` : ''}`,
+
     key: `gitlab|${loc.origin}|${loc.path}`,
     name: loc.path.split('/').pop(),
     pageBranch: (names) => (['blob', 'tree', 'commits'].includes(loc.rest[0]) ? branchIn(loc.rest.slice(1), names) : ''),
@@ -114,7 +147,7 @@ export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
 
     async sibling(name) {
       const r = await call(`${api}/projects/${enc(`${namespace}/${name}`)}`, { missing: true }).catch(() => null);
-      return r ? gitlabHost({ ...loc, path: r.path_with_namespace, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit }) : null;
+      return r ? gitlabHost({ ...loc, path: r.path_with_namespace, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit, writeTokens }) : null;
     },
 
     async repos() {
@@ -122,7 +155,7 @@ export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
         ?? await call(`${api}/users/${enc(namespace)}/projects?per_page=100`, { top: 1000, missing: true }) ?? [];
       return list.map((p) => ({
         name: p.path, url: p.web_url, defaultBranch: p.default_branch,
-        open: () => gitlabHost({ ...loc, path: p.path_with_namespace, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit }),
+        open: () => gitlabHost({ ...loc, path: p.path_with_namespace, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit, writeTokens }),
       }));
     },
   };

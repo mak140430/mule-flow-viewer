@@ -42,11 +42,16 @@ export function addPlayground({ name, script, inputs, versions = null, version =
   save(state);
 }
 
-/** ctx: {engine, project, env, scriptHistory(source) -> Promise<[{sha, short, subject, author, date, script}]> | null} */
+/**
+ * ctx: {engine, project, env, scriptHistory(source) -> Promise<[{sha, short, subject, author, date, script}]> | null,
+ *       keep(anchor, source, script) -> Promise<{branch} | {error} | {same} | null> | null (the script into the
+ *       changes kept for its branch: edits.js), openChanges()}
+ */
 export function renderPlaygroundView(ctx) {
   const state = load();
   let pg = state.items.find((p) => p.id === state.active) || state.items[0];
-  const root = h('div.play');
+  // no engine: nothing runs, so only the script shows (to edit, and add to changes)
+  const root = h(ctx.engine ? 'div.play' : 'div.play.no-engine');
   const output = h('div.play-output-body');
   const status = h('span.muted.play-status');
   const live = h('input', { type: 'checkbox', checked: true });
@@ -237,6 +242,27 @@ export function renderPlaygroundView(ctx) {
     run();
   };
 
+  // the edited script back into its file, as a change kept for the branch it came from (pushed from Changes)
+  const keepState = h('span.play-keep-state');
+  const keepButton = h('button.play-keep', { title: 'Put this script back in its file, as a change kept in this browser for its branch' }, 'Add to changes');
+  keepButton.onclick = async () => {
+    keepButton.disabled = true;
+    keepState.replaceChildren();
+    try {
+      const r = await ctx.keep(keepButton, pg.source, pg.script);
+      if (!r) return;
+      keepState.replaceChildren(...(r.error ? [h('span.ask-edit-error', r.error)]
+        : r.same ? [h('span.muted', 'No change to add')]
+        : [h('span.muted', `Added → ${r.branch}`), h('a', { onclick: () => ctx.openChanges() }, 'Changes')]));
+    } catch (e) {
+      keepState.replaceChildren(h('span.ask-edit-error', e.message));
+    } finally { keepButton.disabled = false; }
+  };
+  const paintKeep = () => {
+    keepButton.hidden = !pg.source?.branch || !ctx.keep;
+    keepState.replaceChildren();
+  };
+
   // shown when the versions' tests give different inputs
   const ownInputs = h('span.muted.play-own-inputs', { title: 'The MUnit test gives a different event at each commit: each version runs on its own' });
 
@@ -257,6 +283,7 @@ export function renderPlaygroundView(ctx) {
     title.value = p.name;
     script.value = p.script;
     renderVersions();
+    paintKeep();
     renderPicker();
     renderInputs();
     output.replaceChildren(h('p.muted', ctx.engine ? 'Running…' : ''));
@@ -281,16 +308,17 @@ export function renderPlaygroundView(ctx) {
       h('button', { onclick: () => add(pg), title: 'A copy of this one' }, 'Duplicate'),
       h('button', { onclick: remove, title: 'Delete this playground' }, 'Delete'),
       h('span.spacer'),
-      h('span.muted.play-env', { title: "p('…') reads this environment's properties (Env in the toolbar)" }, `p() reads ${ctx.env || 'no environment'}`),
-      h('label.run-live', { title: 'Run again after every edit' }, live, 'Live'),
-      h('button.run-button', { title: '⌘↵', onclick: () => run() }, 'Run'),
+      ...(ctx.engine ? [
+        h('span.muted.play-env', { title: "p('…') reads this environment's properties (Env in the toolbar)" }, `p() reads ${ctx.env || 'no environment'}`),
+        h('label.run-live', { title: 'Run again after every edit' }, live, 'Live'),
+        h('button.run-button', { title: '⌘↵', onclick: () => run() }, 'Run')] : []),
       status),
-    ctx.engine ? null : h('p.notice', 'The DataWeave CLI is not installed, so scripts cannot run here. See the setup guide.'),
+    ctx.engine ? null : h('p.notice', 'The DataWeave CLI is not installed: scripts can be edited and added to changes here, not run. The setup guide says how to add it.'),
     resizable(h('section.play-col',
       h('div.play-col-head', h('h3', 'Inputs'), ownInputs, h('span.spacer'), h('a', { onclick: addVar }, '+ Variable'), h('a', { onclick: addAttributes }, '+ Attributes')),
       inputsList),
     h('section.play-col',
-      h('div.play-col-head', h('h3', 'Script'), h('span.spacer'), versionSwitch, historyButton),
+      h('div.play-col-head', h('h3', 'Script'), h('span.spacer'), versionSwitch, historyButton, keepState, keepButton),
       script),
     h('section.play-col',
       h('div.play-col-head', h('h3', 'Output')),
