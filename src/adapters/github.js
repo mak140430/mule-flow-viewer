@@ -3,6 +3,7 @@
 // browser's extension storage and sent only to api.github.com.
 
 import { limiter, politely, isSha, branchIn, segmentsOf } from './git-host.js';
+import { needToken as askToken } from './azure-devops.js';
 
 const enc = encodeURIComponent;
 const RESERVED = new Set(['settings', 'orgs', 'organizations', 'marketplace', 'explore', 'topics', 'notifications', 'login',
@@ -21,8 +22,8 @@ export function githubRepo(url) {
 
 const needToken = (why) => Object.assign(new Error(why), { code: 'token', site: 'github.com', tokenUrl: TOKEN_URL });
 
-/** opts: {fetch, token, apiOrigin (tests), limit} */
-export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), token = '', apiOrigin = '', limit = limiter(8) } = {}) {
+/** opts: {fetch, token, apiOrigin (tests), limit, writeTokens: {site: token} for this browser session (pushes)} */
+export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalThis), token = '', apiOrigin = '', limit = limiter(8), writeTokens = {} } = {}) {
   const fetch = politely(rawFetch);
   const api = apiOrigin || 'https://api.github.com';
   const base = `${api}/repos/${enc(loc.owner)}/${enc(loc.repo)}`;
@@ -64,13 +65,35 @@ export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
 
   const fullTree = (sha) => {
     if (!trees.has(sha)) {
-      const p = call(`${base}/git/trees/${sha}?recursive=1`).then((t) => (t.tree || []).filter((x) => x.type === 'blob').map((x) => ({ path: x.path, id: x.sha })));
+      const p = call(`${base}/git/trees/${sha}?recursive=1`).then((t) => (t.tree || []).filter((x) => x.type === 'blob').map((x) => ({ path: x.path, id: x.sha, mode: x.mode })));
       p.catch(() => trees.delete(sha));
       trees.set(sha, p);
     }
     return trees.get(sha);
   };
   const subject = (m) => (m || '').split('\n')[0];
+
+  // pushes: a token that can write (the saved one is read-only), given for this browser session
+  const NEED = `a fine-grained token with Contents: Read and write on ${loc.owner}/${loc.repo}`;
+  async function write(url, method, body) {
+    const t = writeTokens['github.com'] || token;
+    if (!t) throw askToken('GitHub takes pushes from here only with a token.', 'github.com', TOKEN_URL, NEED);
+    const r = await limit(() => fetch(url, {
+      method, credentials: 'omit', body: body && JSON.stringify(body),
+      headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json', Authorization: `Bearer ${t}` },
+    }));
+    const json = await r.json().catch(() => null);
+    if (r.status === 401) throw askToken('GitHub refused the token (expired or revoked).', 'github.com', TOKEN_URL, NEED);
+    if (r.status === 403 || r.status === 404) {
+      if (/protected branch|rule/i.test(json?.message || '')) throw Object.assign(new Error(`GitHub refused the push: ${json.message}`), { code: 'denied' });
+      throw askToken('The token cannot write to this repository.', 'github.com', TOKEN_URL, NEED);
+    }
+    if (r.status === 422 && /fast forward|already exists/i.test(json?.message || '')) {
+      throw Object.assign(new Error('The branch changed on GitHub while pushing: push again to put the changes on top.'), { code: 'moved' });
+    }
+    if (!r.ok) throw new Error(`GitHub answered ${r.status}${json?.message ? `: ${json.message}` : ''}`);
+    return json;
+  }
 
   return {
     key: `github|${loc.owner}/${loc.repo}`,
@@ -138,6 +161,23 @@ export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
       return (await call(`${base}/compare/${a}...${b}?per_page=1`)).merge_base_commit?.sha || null;
     },
 
+    /** One commit on `branch` (see git-host.js push): a tree on the start's, a commit, the branch moved to it. */
+    async push({ branch, from, merge, changes, message, isNew }) {
+      const start = await write(`${base}/git/commits/${from}`, 'GET');
+      const modes = new Map((await fullTree(from).catch(() => [])).map((f) => [f.path, f.mode]));
+      const tree = await write(`${base}/git/trees`, 'POST', {
+        base_tree: start.tree.sha,
+        tree: changes.map((c) => (c.text == null ? { path: c.path, mode: modes.get(c.path) || '100644', type: 'blob', sha: null }
+          : { path: c.path, mode: modes.get(c.path) || '100644', type: 'blob', content: c.text })),
+      });
+      const commit = await write(`${base}/git/commits`, 'POST', { message, tree: tree.sha, parents: [from, ...(merge ? [merge] : [])] });
+      if (isNew) await write(`${base}/git/refs`, 'POST', { ref: `refs/heads/${branch}`, sha: commit.sha });
+      else await write(`${base}/git/refs/heads/${branch.split('/').map(enc).join('/')}`, 'PATCH', { sha: commit.sha, force: false });
+      return { sha: commit.sha };
+    },
+
+    prUrl: (branch, target, title = '') => `https://github.com/${enc(loc.owner)}/${enc(loc.repo)}/compare/${target.split('/').map(enc).join('/')}...${branch.split('/').map(enc).join('/')}?expand=1${title ? `&title=${enc(title)}` : ''}`,
+
     async pullRequest() {
       if (loc.rest[0] !== 'pull' || !/^\d+$/.test(loc.rest[1] || '')) return null;
       const p = await call(`${base}/pulls/${loc.rest[1]}`);
@@ -147,7 +187,7 @@ export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
 
     async sibling(name) {
       const r = await call(`${api}/repos/${enc(loc.owner)}/${enc(name)}`, { missing: true }).catch(() => null);
-      return r ? githubHost({ ...loc, repo: r.name, rest: [], url: '' }, { fetch: rawFetch, token, apiOrigin, limit }) : null;
+      return r ? githubHost({ ...loc, repo: r.name, rest: [], url: '' }, { fetch: rawFetch, token, apiOrigin, limit, writeTokens }) : null;
     },
 
     async repos() {
@@ -155,7 +195,7 @@ export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
         ?? await call(`${api}/users/${enc(loc.owner)}/repos?per_page=100`, { top: 1000 });
       return (list || []).filter((r) => !r.archived).map((r) => ({
         name: r.name, url: r.html_url, defaultBranch: r.default_branch,
-        open: () => githubHost({ ...loc, repo: r.name, rest: [], url: '' }, { fetch: rawFetch, token, apiOrigin, limit }),
+        open: () => githubHost({ ...loc, repo: r.name, rest: [], url: '' }, { fetch: rawFetch, token, apiOrigin, limit, writeTokens }),
       }));
     },
   };

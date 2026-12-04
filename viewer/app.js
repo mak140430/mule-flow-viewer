@@ -11,14 +11,22 @@ import { FileVersions } from '../src/core/element-history.js';
 import { defaultColumns, gridRows, renderGrid } from '../src/core/branch-grid.js';
 import { locate } from '../src/core/locate.js';
 import { openPalette } from '../src/core/palette.js';
-import { pickBranch, pickCommit } from '../src/core/branch-picker.js';
-import { scriptHistory } from '../src/core/script-history.js';
+import { pickBranch, pickCommit, pickWorkBranch } from '../src/core/branch-picker.js';
+import { renderPushBar } from '../src/core/push.js';
+import { renderTextDiff } from '../src/core/text-diff.js';
+import { scriptHistory, replaceScript, scriptIn } from '../src/core/script-history.js';
 import { paintBlame, clearBlame } from '../src/core/blame.js';
 import { secureConfigs, decryptAll, guardSecrets } from '../src/core/secure.js';
 import { testSamples } from '../src/core/chain.js';
 import { Libraries } from '../src/core/libraries.js';
 import { releaseNotes, openNotes } from '../src/core/notes.js';
-import { walkFlow } from '../src/core/model.js';
+import { walkFlow, scriptsOf } from '../src/core/model.js';
+import { modulePath } from '../src/core/dataweave.js';
+import { createAsk } from '../src/core/ask.js';
+import { mergeRevisions, mergedAdapter, overlayAdapter, resultOf, markedText } from '../src/core/merge.js';
+import { createChanges, unifiedDiff, countChanges, isStableBranch, validBranchName, rebaseChanges, mergeEdit } from '../src/core/edits.js';
+import { renderMergeView } from '../src/core/merge-view.js';
+import { conflictPrompt, parseSuggestion } from '../src/core/merge-ai.js';
 import { header, section, dwIcon } from '../src/core/details.js';
 import { renderPlaygroundView, addPlayground } from '../src/core/playground.js';
 import { devServerAdapter, serverEngine } from '../src/adapters/dev-server.js';
@@ -38,6 +46,8 @@ guardSecrets();
 const $ = (id) => document.getElementById(id);
 const MULE_DIR = 'src/main/mule/';
 const WORKTREE = 'WORKTREE';
+const MERGED = 'MERGED';     // the target as it would be after a merge (from: the source's tip), in memory
+const CHANGES = 'CHANGES';   // the branch with the changes kept in this browser (edits.js), not pushed
 
 const prefs = {
   get(k) { try { return localStorage.getItem(`mfv.${k}`); } catch { return null; } },
@@ -58,6 +68,7 @@ let xml = null;         // XML pane of the open file, while it is shown
 let xmlIds = [];        // canvas ids of the elements marked in it
 let libraries = null;   // shared library flows (Libraries), when the adapter can read them
 let libFlows = null;    // flow name -> {lib, project, flow}, for the live project
+let ask = null;         // the Ask window (createAsk)
 const versions = new Map();   // file -> Promise<FileVersions>, for element history
 
 // history: commits of the whole project, or of one file (+ the DataWeave it uses)
@@ -76,13 +87,15 @@ function readHash() {
     // merge preview: vs is the other side's tip, into its branch; with: the branch name of base in a comparison
     vs: p.get('vs'), into: p.get('into'), with: p.get('with'), grid: p.get('grid'), search: p.get('search'),
     lib: p.get('lib'), libv: p.get('libv'), src: p.get('src'), play: p.get('play') || p.get('playground'),
-    checks: p.get('checks'), trace: p.get('trace'), impact: p.get('impact'), app: p.get('app'),
+    checks: p.get('checks'), trace: p.get('trace'), impact: p.get('impact'), text: p.get('text'), app: p.get('app'),
     // a branch shown on its own, read-only (not compared with anything)
     at: p.get('at'),
+    // merging: from is the source's tip when rev is MERGED; merge shows its files and conflicts
+    from: p.get('from'), merge: p.get('merge'), changes: p.get('changes'),
   };
 }
 
-const REV_KEYS = ['rev', 'base', 'ref', 'vs', 'into', 'with', 'at'];
+const REV_KEYS = ['rev', 'base', 'ref', 'vs', 'into', 'with', 'at', 'from'];
 
 /** Keeps the open commit (rev, base, ref, ...) unless rev is given; rev: null closes it. */
 function writeHash(state, push) {
@@ -146,14 +159,22 @@ function closePanel() {
   writeHash({ file: s.file, flow: s.flow }, false);
 }
 
+/** Draws what the address says; the Ask window follows it. */
 async function route() {
+  document.body.classList.remove('text-view');   // a text view has its own index of files in place of the sidebar
+  await drawRoute();
+  ask?.refresh();
+  paintChangesButton();
+}
+
+async function drawRoute() {
   if (!live) return;
   const seq = ++routeSeq;
   const s = readHash();
   const rev = s.rev && adapter.history ? s.rev : null;
   if (!rev && s.at && adapter.branches) log.branches ??= await adapter.branches();
   const at = !rev && s.at && log.branches?.tips?.[s.at] ? s.at : null;
-  const key = rev ? `${s.ref || ''}|${rev}|${s.base || ''}|${s.vs || ''}` : at ? `at:${at}` : null;
+  const key = rev ? `${s.ref || ''}|${rev}|${s.base || ''}|${s.vs || ''}${rev === MERGED ? `|${s.from}|${mergeOf(s)?.version}` : ''}${rev === CHANGES ? `|${changesFor(s.ref)?.version}` : ''}` : at ? `at:${at}` : null;
   if (key !== rendered.rev) {
     if (at) {
       // another branch, read-only: its own project, shown like the working copy
@@ -190,17 +211,24 @@ async function route() {
     if (seq !== routeSeq) return;
   }
   $('impact-toggle').classList.toggle('active', !!s.impact);
-  if (s.impact && rev) return renderImpactRoute();
+  $('text-toggle').classList.toggle('active', !!s.text);
+  // every view's button shows whether it is the one open, whichever view returns below
   $('grid-toggle').classList.toggle('active', !!s.grid);
+  $('merge-toggle').classList.toggle('active', !!s.merge);
+  $('changes-toggle').classList.toggle('active', !!s.changes || rev === CHANGES);
+  $('overview-toggle').classList.toggle('active', !!s.app);
+  $('checks-toggle').classList.toggle('active', !!s.checks);
+  $('play-toggle').classList.toggle('active', !!s.play);
+  if (s.impact && rev) return renderImpactRoute();
+  if (s.text && rev) return renderTextRoute(s);
+  if (s.changes) return renderChangesRoute(s, seq);
+  if (s.merge && mergeOf(s)) return renderMergeRoute(s, seq);
   // these views read the version shown: in a comparison, its newer side
   if (s.grid) return renderGridView(s, seq);
   if (s.search) return renderSearchView(s, seq);
-  $('overview-toggle').classList.toggle('active', !!s.app);
   if (s.app) return renderOverviewRoute(s);
-  $('checks-toggle').classList.toggle('active', !!s.checks);
   if (s.checks) return renderChecksRoute();
   if (s.trace && project.flows.has(s.trace)) return renderTraceRoute(s);
-  $('play-toggle').classList.toggle('active', !!s.play);
   if (s.play) return renderPlayView();
   const file = hasFile(s.file) ? s.file : defaultFile();
   // a diff draws every changed file on one page; otherwise the canvas is one file
@@ -257,8 +285,36 @@ function projectAt(rev) {
 }
 
 /** The diff for the URL's comparison; d.revs = {base, head} (head null: the working tree). */
-async function loadDiff(rev, base, vs, { with: withName, ref } = {}) {
+async function loadDiff(rev, base, vs, s = {}) {
+  const { with: withName, ref } = s;
   let d;
+  if (rev === MERGED) {
+    // the target after the merge, compared with the target: what a pull request into it would change
+    const m = mergeOf(s);
+    if (!m) throw new Error('nothing to merge');
+    const [older, files, target] = await Promise.all([projectAt(vs), m.files, adapter.at(vs)]);
+    const newer = await loadProject(mergedAdapter(target, files, m.resolutions), catalog);
+    await applySecrets(newer, env);
+    d = diffProjects(older, newer);
+    d.revs = { base: vs, head: MERGED };
+    d.libraries = [];
+    d.libFlows = libFlows;
+    return d;
+  }
+  if (rev === CHANGES) {
+    // the branch with the changes kept here, compared with the branch
+    const branch = ref || log.branches?.current || '';
+    const tip = startOf(branch);
+    const source = tip ? await adapter.at(tip) : adapter;
+    const texts = new Map(changesFor(branch).list().map((f) => [f.path, f.after]));
+    const [older, newer] = await Promise.all([tip ? projectAt(tip) : live,
+      loadProject(overlayAdapter(source, texts), catalog).then(async (p) => { await applySecrets(p, env); return p; })]);
+    d = diffProjects(older, newer);
+    d.revs = { base: tip || 'HEAD', head: CHANGES, branch };
+    d.libraries = [];
+    d.libFlows = libFlows;
+    return d;
+  }
   if (rev === WORKTREE) {
     d = diffProjects(await projectAt('HEAD'), live);
     d.revs = { base: 'HEAD', head: null };
@@ -336,7 +392,8 @@ async function commitList(file, ref = '') {
   return log.file;
 }
 
-async function renderDiffBar({ rev, base, ref, file, vs, into, with: withName }) {
+async function renderDiffBar(s) {
+  const { rev, base, ref, file, vs, into, with: withName } = s;
   document.body.classList.toggle('diff-mode', !!rev);
   $('colour-wrap').hidden = !!rev || !adapter.versions;
   $('history').classList.toggle('active', !!rev);
@@ -349,10 +406,15 @@ async function renderDiffBar({ rev, base, ref, file, vs, into, with: withName })
   $('branch').dataset.value = branch;
   $('branch').hidden = branches.length < 2;
 
-  const list = await commitList(file || defaultFile(), ref || '');
+  // a new branch (changes kept here, not pushed) has the commits of the branch it starts from
+  const fresh = rev === CHANGES && ref && !tipOf(ref) ? changesFor(ref).meta : null;
+  const list = await commitList(file || defaultFile(), fresh ? (fresh.from === currentBranch ? '' : fresh.from || '') : ref || '');
   const options = [];
-  const compare = base && !(base === list.mergeBase && rev === list.head);
+  // the branch's own changes since the default branch are "All changes since", not a comparison (unless merged elsewhere)
+  const compare = base && !(base === list.mergeBase && rev === list.head && (!into || into === defaultBranch));
   if (compare) options.push(h('option', { value: COMPARE }, vs ? `Merge preview into ${into || 'HEAD'}` : `Compared with ${withName || base.slice(0, 7)}`));
+  const merge = mergeOf(s);
+  if (merge) options.push(h('option', { value: MERGED }, `${into || defaultBranch} after the merge`));
   if (list.mergeBase && list.mergeBase !== list.head) {
     options.push(h('option', { value: RANGE }, `All changes since ${defaultBranch}`));
   }
@@ -361,8 +423,9 @@ async function renderDiffBar({ rev, base, ref, file, vs, into, with: withName })
   const select = $('commit');
   select.replaceChildren(...options);
   const current = list.commits.find((c) => c.sha === rev || c.short === rev);
-  if (!current && !base && rev !== WORKTREE) select.prepend(h('option', { value: rev }, rev));
-  select.value = compare ? COMPARE : base ? RANGE : current?.sha || rev;
+  if (rev === CHANGES) select.prepend(h('option', { value: CHANGES }, 'Your changes'));
+  else if (!current && !base && rev !== WORKTREE) select.prepend(h('option', { value: rev }, rev));
+  select.value = rev === MERGED ? MERGED : compare ? COMPARE : base ? RANGE : current?.sha || rev;
   // the list to type into: the comparisons, then the commits with their author and date
   const bySha = new Map(list.commits.map((c) => [c.sha, c]));
   commitItems = [...select.options].map((o) => {
@@ -389,12 +452,16 @@ async function renderDiffBar({ rev, base, ref, file, vs, into, with: withName })
     : '';
   $('commit-meta').classList.toggle('conflict', !!diff?.conflicts?.size);
   $('notes').onclick = () => showNotes(select.selectedOptions[0]?.text || rev);
-  $('commit-meta').textContent = compare ? conflicts
+  const kept = rev === CHANGES ? changesFor(branch).size : 0;
+  $('commit-meta').textContent = rev === CHANGES ? [`${plural(kept, 'file')} changed in this browser, not pushed`, fresh ? `new branch from ${fresh.from}` : null].filter(Boolean).join(' · ')
+    : rev === MERGED ? `what merging ${ref || currentBranch} would change on ${into || defaultBranch}`
+    : compare ? conflicts
     : base ? [ahead ? plural(ahead, 'commit') : null, 'compared with where it branched off', conflicts || null].filter(Boolean).join(' · ')
     : current
       ? `${current.author} · ${new Date(current.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}${current.parents.length > 1 ? ' · merge, compared with first parent' : ''}`
       : rev === WORKTREE ? 'compared with HEAD' : '';
   fullTitle($('commit-meta'));
+  paintMergeButtons(s, merge);
   $('commit-pick').title = select.selectedOptions[0]?.text || '';
 }
 
@@ -405,7 +472,11 @@ function fullTitle(el) {
 
 function openCommit(rev, ref = readHash().ref) {
   const s = readHash();
-  if (rev === COMPARE) return;
+  if (rev === MERGED && s.vs) return writeHash({ file: s.file, flow: s.flow, rev: MERGED, base: s.base, vs: s.vs, from: s.rev === MERGED ? s.from : s.rev, ref: s.ref, into: s.into }, true);
+  if (rev === COMPARE) {
+    if (s.rev === MERGED) writeHash({ file: s.file, flow: s.flow, rev: s.from, base: s.base, vs: s.vs, ref: s.ref, into: s.into }, true);
+    return;
+  }
   if (rev === RANGE) {
     return writeHash({ file: s.file, flow: s.flow, rev: log.all.head, base: log.all.mergeBase, vs: log.all.defaultHead, into: log.branches.default, ref }, true);
   }
@@ -506,6 +577,8 @@ function renderCanvas(file, selectedId) {
         diff.sides?.files.get(c.path) ? h('span.muted.diff-side', sideText(c.status || 'changed', diff.sides.files.get(c.path), diff.sides.names)) : null),
       renderConfig(c, ctx))));
     main.scrollTop = 0;
+    // a branch as it would be (your changes, a merge's result): it fills in, step by step
+    if (diff.revs?.head === CHANGES || diff.revs?.head === MERGED) reveal(main);
     return;
   }
   const config = diff ? diff.configs.get(file) : project.configFor(file);
@@ -513,6 +586,32 @@ function renderCanvas(file, selectedId) {
   if (error) main.append(h('p.notice', `${file}: ${error.message}`));
   if (config) main.append(renderConfig(config, canvasCtx(selectedId)));
   main.scrollTop = 0;
+}
+
+/**
+ * The canvas fills in: each file's heading, then its flows, each flow's steps left to right; what changed lands last
+ * in its flow, with a ring. About two seconds at most, however much there is; nothing moves for reduced motion.
+ */
+function reveal(main) {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const STEP = 55;
+  const MAX = 1900;
+  let t = 0;
+  const at = (el, ms, cls = 'reveal-in') => { el.style.setProperty('--reveal', `${Math.min(ms, MAX)}ms`); el.classList.add(cls); };
+  for (const file of main.querySelectorAll('.diff-file')) {
+    at(file.querySelector('.diff-file-head') || file, t);
+    t += STEP * 2;
+    for (const flow of file.querySelectorAll('.flow')) {
+      at(flow, t);
+      t += STEP * 2;
+      const nodes = [...flow.querySelectorAll('.node')];
+      const changed = (n) => /diff-(added|changed|removed)/.test(n.className);
+      for (const n of nodes.filter((x) => !changed(x))) { at(n, t); t += STEP; }
+      for (const n of nodes.filter(changed)) { at(n, t, 'reveal-mark'); t += STEP * 3; }
+    }
+  }
+  // done: the classes go, or the steps would play again when the canvas is put back
+  setTimeout(() => main.querySelectorAll('.reveal-in, .reveal-mark').forEach((el) => el.classList.remove('reveal-in', 'reveal-mark')), Math.min(t, MAX) + 1400);
 }
 
 function markSelection(id) {
@@ -549,14 +648,18 @@ function renderPlayView() {
   $('panel-resize').hidden = true;
   renderTree(null, null);
   $('main').replaceChildren(renderPlaygroundView({ engine, project, env,
-    scriptHistory: adapter.versions ? (source) => adapter.versions(source.path).then((v) => scriptHistory(v, source)) : null }));
+    scriptHistory: adapter.versions ? (source) => adapter.versions(source.path).then((v) => scriptHistory(v, source)) : null,
+    keep: adapter.branches ? keepScript : null,
+    openChanges: () => writeHash({ file: readHash().file, changes: '1' }, true) }));
   $('main').scrollTop = 0;
 }
 
 /** A script and its inputs (from a Run block) as a new playground, opened. */
 function openPlayground(data) {
-  addPlayground(data);
+  // the branch the script was read from: where an edit to it goes back (a merge result has none)
   const s = readHash();
+  const branch = s.rev === MERGED ? null : s.rev === CHANGES ? s.ref || log.branches?.current : viewBranch();
+  addPlayground({ ...data, source: data.source && branch ? { ...data.source, branch, project: projectKey() } : data.source });
   writeHash({ file: s.file, play: '1' }, true);
 }
 
@@ -874,6 +977,7 @@ function setupXmlPane() {
 function renderPanel(s) {
   const panel = $('panel');
   const ctx = { project, icons, env, diff, engine, compareEngine: diff ? engine : null, onNavigate: navigate, onSelect: select, openDwl, close: closePanel, askKey, toggleWide, openPlayground,
+    onAsk: () => ask.about(),
     onTrace: diff ? null : (name) => writeHash({ file: readHash().file, trace: name }, true), usedBy: diff ? null : usedByOwn(), onImage: exportFlow };
   if (diff?.conflicts && s.vs) {
     const current = log.branches?.current;
@@ -1111,6 +1215,38 @@ const impacts = new WeakMap();   // diff -> impact()
 function impactOf(d) {
   if (!impacts.has(d)) impacts.set(d, impact(d));
   return impacts.get(d);
+}
+
+/** Opens a project file: a Mule configuration on the canvas, a script in the panel, anything else as source. */
+function openPath(path) {
+  const s = readHash();
+  if (/^src\/main\/mule\/.+\.xml$/.test(path)) writeHash({ file: path }, true);
+  else if (/\.dwl$/.test(path)) writeHash({ file: s.file, flow: s.flow, dwl: resourcePath(path) || path }, true);
+  else writeHash({ file: s.file, flow: s.flow, src: path }, true);
+}
+
+/** The comparison on screen as text: every file whose text differs, as a unified diff. */
+function renderTextRoute(s) {
+  leaveCanvas();
+  $('xml').hidden = true;
+  $('panel').hidden = true;
+  renderDiffTree(null, null);
+  const a = diff.base.texts;
+  const b = diff.head.texts;
+  const paths = [...new Set([...a.keys(), ...b.keys()])].filter((p) => (a.get(p) ?? null) !== (b.get(p) ?? null)).sort();
+  const main = $('main');
+  if (!paths.length) return main.replaceChildren(h('div.empty-state', 'No text differs.'));
+  const patch = () => paths.map((p) => unifiedDiff(p, a.get(p) ?? null, b.get(p) ?? null)).join('');
+  document.body.classList.add('text-view');
+  main.replaceChildren(renderTextDiff({
+    files: paths.map((p) => ({ path: p, before: a.get(p) ?? null, after: b.get(p) ?? null })),
+    onOpen: openPath,
+    head: [h('div.merge-head',
+      h('span.spacer'),
+      h('button', { title: 'Every change as one patch, for git apply', onclick: (e) => { navigator.clipboard?.writeText(patch()); e.target.textContent = 'Copied'; } }, 'Copy as patch'),
+      h('button', { onclick: () => writeHash({ file: s.file, flow: s.flow }, true) }, 'Back to the canvas'))],
+  }));
+  main.scrollTop = 0;
 }
 
 function renderImpactRoute() {
@@ -1454,6 +1590,390 @@ async function showWhere() {
   $('where-back').onclick = () => { const s = readHash(); writeHash({ file: s.file, flow: s.flow, rev: null }, true); };
 }
 
+// ------------------------------------------------------------------ merging (merge.js, merge-view.js)
+
+const merges = new Map();   // `${source}|${target}|${base}` -> {files: Promise, resolutions, version, save()}
+
+/** The merge the address shows (a merge preview, or its result), or null. Resolutions last for the browser session. */
+function mergeOf(s) {
+  if (!s.rev || !s.vs || !s.base || !adapter.at) return null;
+  const source = s.rev === MERGED ? s.from : s.rev;
+  if (!source || source === WORKTREE) return null;
+  const key = `${source}|${s.vs}|${s.base}`;
+  if (!merges.has(key)) {
+    const stored = `mfv.merge.${key}`;
+    let saved = {};
+    try { saved = JSON.parse(sessionStorage.getItem(stored) || '{}'); } catch { /* none */ }
+    const m = {
+      key, version: 0,
+      resolutions: new Map(Object.entries(saved)),
+      files: mergeRevisions(adapter, { base: s.base, source, target: s.vs }),
+      save() {
+        this.version++;
+        const done = (x) => Object.fromEntries(Object.entries(x || {}).filter(([, v]) => !v.pending));
+        const keep = [...this.resolutions].map(([p, r]) => [p, { picks: r.picks, file: r.file, suggest: done(r.suggest) }]);
+        try { sessionStorage.setItem(stored, JSON.stringify(Object.fromEntries(keep))); } catch { /* full */ }
+      },
+    };
+    m.files.catch(() => merges.delete(key));
+    merges.set(key, m);
+  }
+  return merges.get(key);
+}
+
+function mergeNames(s) {
+  const b = log.branches || {};
+  return { source: s.ref || b.current || 'this branch', target: s.into || b.default || 'the target' };
+}
+
+/** A merge preview of source into target (branch names), from where they split. */
+async function mergeInto(target, source) {
+  const { tips, current } = log.branches;
+  if (!tips[target] || !tips[source] || !adapter.mergeBase) return;
+  const base = await adapter.mergeBase(tips[target], tips[source]).catch(() => null);
+  if (!base) return;
+  const s = readHash();
+  writeHash({ file: s.file, flow: s.flow, merge: s.merge, rev: tips[source], base, vs: tips[target], into: target, ref: source === current ? null : source }, true);
+}
+
+/** The diff bar's "into" (the target) and conflicts buttons. */
+function paintMergeButtons(s, merge) {
+  const into = $('into');
+  const toggle = $('merge-toggle');
+  into.hidden = toggle.hidden = !merge;
+  if (!merge) return;
+  const names = mergeNames(s);
+  into.replaceChildren(h('span.muted', 'into'), h('span', names.target));
+  into.title = `Merging ${names.source} into ${names.target}: pick another branch to merge into`;
+  toggle.textContent = 'Conflicts';
+  toggle.classList.remove('conflict');
+  merge.files.then((files) => {
+    if (readHash().vs !== s.vs) return;
+    const open = files.filter((f) => f.kind === 'conflict' && resultOf(f, merge.resolutions.get(f.path)) === undefined).length;
+    const all = files.filter((f) => f.kind === 'conflict').length;
+    toggle.textContent = all ? (open ? `${open} ${open === 1 ? 'conflict' : 'conflicts'}` : 'Conflicts resolved') : 'No conflicts';
+    toggle.classList.toggle('conflict', !!open);
+    toggle.title = `${files.length} ${files.length === 1 ? 'file' : 'files'} to merge${all ? `, ${all} with conflicts` : ''}: see them, and resolve each conflict`;
+  }, () => { toggle.textContent = 'Conflicts'; toggle.title = 'Could not merge these branches here'; });
+}
+
+/** What each branch set out to do: its commit subjects since they split (asked once per merge). */
+function mergeCommits(s, m) {
+  if (!adapter.log) return Promise.resolve({});
+  m.commits ??= Promise.all([adapter.log(s.base, m.key.split('|')[0]), adapter.log(s.base, s.vs)])
+    .then(([a, b]) => ({ source: (a.commits || []).map((c) => c.subject), target: (b.commits || []).map((c) => c.subject) }))
+    .catch(() => ({}));
+  return m.commits;
+}
+
+/** Claude Code's or Codex's proposal for the n-th conflict of f (ask.js run(), a chat of the merge's own). */
+async function suggestResolution(s, m, f, n) {
+  const names = mergeNames(s);
+  const chat = `merge-${m.key.split('|').map((x) => x.slice(0, 10)).join('-')}`;
+  const commits = await mergeCommits(s, m);
+  const r = await ask.run({ chat, text: conflictPrompt(f, n, names, commits), files: [{ path: f.path, text: markedText(f.hunks, names) }] });
+  if (r.error) return { error: r.error, by: r.provider };
+  return { ...parseSuggestion(r.text), by: r.provider, model: r.model };
+}
+
+async function renderMergeRoute(s, seq) {
+  leaveCanvas();
+  $('xml').hidden = true;
+  $('panel').hidden = true;
+  renderTree(null, null);
+  const main = $('main');
+  const m = mergeOf(s);
+  main.replaceChildren(h('div.empty-state', 'Merging…'));
+  let files;
+  try {
+    files = await m.files;
+  } catch (e) {
+    if (seq === routeSeq) main.replaceChildren(h('p.notice', `Could not merge these branches: ${e.message}`));
+    return;
+  }
+  if (seq !== routeSeq) return;
+  const open = (path) => {
+    const at = { file: s.file, flow: s.flow };
+    if (/\.xml$/.test(path) && /^src\/main\/mule\//.test(path)) writeHash({ file: path }, true);
+    else if (/\.dwl$/.test(path)) writeHash({ ...at, dwl: resourcePath(path) || path }, true);
+    else writeHash({ ...at, src: path }, true);
+  };
+  main.replaceChildren(renderMergeView({
+    files, names: mergeNames(s), resolutions: m.resolutions,
+    onChange: () => { m.save(); paintMergeButtons(s, m); },
+    onOpen: open,
+    onResult: () => openCommit(MERGED),
+    suggest: ask ? (f, n) => suggestResolution(s, m, f, n) : null,
+    who: () => ask?.who() || '',
+    pushBar: adapter.push ? () => mergePushBar(s, m, files) : null,
+  }));
+}
+
+/**
+ * The merge result pushed as a new branch: a merge commit of the target's tip and the source's, so a pull request
+ * from it into the target has nothing left to resolve.
+ */
+function mergePushBar(s, m, files) {
+  const names = mergeNames(s);
+  const source = s.rev === MERGED ? s.from : s.rev;
+  const key = `mfv.pushed.${projectKey()}|merge:${m.key}`;
+  let pushed = null;
+  try { pushed = JSON.parse(sessionStorage.getItem(key) || 'null'); } catch { /* none */ }
+  const short = (b) => b.replace(/^origin\//, '').replace(/^(feature|bugfix|hotfix)\//, '');
+  return renderPushBar({
+    branch: `merge/${short(names.source)}-into-${short(names.target)}`, nameable: true, pushed,
+    valid: (b) => pushBlock(b) || (tipOf(b) ? `${b} exists already: name a new branch for the merge.` : ''),
+    message: `Merge ${names.source.replace(/^origin\//, "")} into ${names.target.replace(/^origin\//, "")}`,
+    target: names.target.replace(/^origin\//, ''),
+    branches: prTargets(),
+    push: async (branch, message) => {
+      const texts = {};
+      for (const f of files) {
+        const t = resultOf(f, m.resolutions.get(f.path));
+        if (t === undefined) return { ok: false, message: `${f.path} still has a conflict.` };
+        if (t !== f.target) texts[f.path] = t;
+      }
+      const r = await adapter.push({ branch, from: s.vs, fromName: names.target, merge: source, files: texts, message });
+      // the target here is ahead of the remote's: merge into the remote's instead
+      const theirs = `origin/${names.target}`;
+      if (r.error === 'unpushed' && tipOf(theirs) && !names.target.startsWith('origin/')) r.action = { label: `Merge into ${theirs}`, run: () => mergeInto(theirs, names.source) };
+      return r;
+    },
+    prUrl: (b, target, title) => adapter.prUrl(b, target, title),
+    setToken: setWriteToken,
+    onPushed: (r, target) => afterPush('', r, target, key),
+  });
+}
+
+// ------------------------------------------------------------------ changes kept in this browser (edits.js)
+
+const changeStores = new Map();
+const projectKey = () => `${adapter?.remote ? 'host' : 'clone'}:${adapter?.name || ''}`;
+const tipOf = (branch) => log.branches?.tips?.[branch] || log.branches?.tips?.[`origin/${branch}`] || null;
+const isStable = (branch) => isStableBranch(branch, log.branches?.default);
+
+/** The branch on screen: one opened read-only, else the one checked out (the page's, on a code host). */
+const viewBranch = () => readHash().at || log.branches?.current || '';
+
+/**
+ * Where changes made while looking at `view` go: that branch, unless it is a stable one (main, qa, ...), which
+ * nothing is pushed to: then the feature branch picked for it in this session, or null before one is.
+ */
+function workBranch(view = viewBranch()) {
+  if (!isStable(view)) return view;
+  return sessionStorage.getItem(`mfv.work.${projectKey()}|${view}`) || null;
+}
+
+/** The changes kept for a branch of this project. */
+function changesFor(branch) {
+  branch ||= log.branches?.current || '';
+  const key = `${projectKey()}|${branch}`;
+  if (!changeStores.has(key)) {
+    const store = createChanges(key, branch);
+    store.onChange(paintChangesButton);
+    changeStores.set(key, store);
+  }
+  return changeStores.get(key);
+}
+
+/** The commit a branch's changes start from: its tip, or for a new branch (not pushed yet) where it was cut. */
+function startOf(branch) {
+  return tipOf(branch) || changesFor(branch).meta?.fromSha || null;
+}
+
+/** A file of a branch as the repository has it, before the changes kept here (null: absent). */
+async function branchText(branch, path) {
+  const sha = startOf(branch);
+  const source = sha ? await adapter.at(sha) : adapter;
+  return source.read(path).catch(() => null);
+}
+
+/** Branches started in this browser session (with changes kept, not pushed yet). */
+function newBranches() {
+  const prefix = `mfv.changes.${projectKey()}|`;
+  return Object.keys(sessionStorage).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))
+    .filter((b) => !tipOf(b) && changesFor(b).meta?.isNew);
+}
+
+/** On a stable branch: asks which feature branch takes the changes (a new one starts here). -> its store, or null. */
+async function chooseWorkBranch(anchor, view = viewBranch()) {
+  log.branches ??= await adapter.branches();
+  const names = [...new Set([...(log.branches.branches || []).map((b) => b.replace(/^origin\//, '')), ...newBranches()])].filter((b) => !isStable(b));
+  const exists = (n) => !!tipOf(n) || newBranches().includes(n);
+  const r = await pickWorkBranch(anchor, {
+    stable: view, branches: names, suggest: 'feature/', exists,
+    valid: (n) => validBranchName(n) && !isStable(n),
+  });
+  if (!r) return null;
+  sessionStorage.setItem(`mfv.work.${projectKey()}|${view}`, r.branch);
+  const store = changesFor(r.branch);
+  if (r.isNew) { if (!store.meta?.isNew) store.setMeta({ isNew: true, from: view, fromSha: tipOf(view) || log.all?.head || null }); }
+  else if (tipOf(r.branch)) store.setMeta({ isNew: false });   // one started here earlier keeps where it started
+  paintChangesButton();
+  return store;
+}
+
+/**
+ * A script edited in the playground back into its file, kept for the branch it was opened on (a stable branch's
+ * feature branch, picked on first use). -> {branch} | {same} | {error} | null (no branch picked).
+ */
+async function keepScript(anchor, source, script) {
+  if (source.project && source.project !== projectKey()) return { error: 'This script is from another project.' };
+  log.branches ??= await adapter.branches();
+  const work = workBranch(source.branch);
+  const store = work ? changesFor(work) : await chooseWorkBranch(anchor, source.branch);
+  if (!store) return null;
+  const kept = store.textOf(source.path);
+  const before = kept !== undefined ? kept : await branchText(store.branch, source.path);
+  if (before == null) return { error: `${source.path} is not on ${store.branch}.` };
+  // the script there may not be the one opened (opened on main, kept on a branch someone changed it on): only the
+  // edit made in the playground goes in, merged with theirs
+  const now = scriptIn(before, source);
+  if (source.original != null && now != null && now !== source.original && now !== script) {
+    const m = mergeEdit(source.original, script, now);
+    if (m.conflict) return { error: `Someone changed this script on ${store.branch} at or next to the lines you changed. Switch to ${store.branch}, open the script from there, and make your change again.` };
+    script = m.text;
+  }
+  const r = replaceScript(before, source, script);
+  if (r.error) return r;
+  if (r.text === before) return { same: true };
+  store.set(source.path, before, r.text);
+  return { branch: store.branch };
+}
+
+/** The branch whose kept changes the address is about: the one drawn with them, else where changes go now. */
+function changesBranch(s = readHash()) {
+  return s.rev === CHANGES ? (s.ref || log.branches?.current || '') : workBranch();
+}
+
+function paintChangesButton() {
+  if (!adapter || !log.branches) return;
+  const branch = changesBranch();
+  const store = branch ? changesFor(branch) : null;
+  // pushed, its pull request not opened yet: the button stays, to reach that step
+  const pushed = !store?.size && branch && sessionStorage.getItem(`mfv.pushed.${projectKey()}|${branch}`);
+  $('changes-toggle').hidden = !store?.size && !pushed;
+  $('changes-count').textContent = store?.size || '';
+  $('changes-toggle').title = store?.size ? `Changes kept for ${branch} in this browser: review them, see them on the canvas`
+    : pushed ? `Pushed to ${branch}: open its pull request` : '';
+}
+
+async function renderChangesRoute(s, seq) {
+  leaveCanvas();
+  $('xml').hidden = true;
+  $('panel').hidden = true;
+  renderTree(null, null);
+  if (!log.branches && adapter.branches) log.branches = await adapter.branches();
+  const branch = changesBranch(s);
+  const main = $('main');
+  if (!branch) {
+    main.replaceChildren(h('div.empty-state', `${viewBranch()} is a stable branch: changes go to a feature branch, picked when you add the first one.`));
+    return;
+  }
+  const store = changesFor(branch);
+  const meta = store.meta;
+  const pushedKey = `mfv.pushed.${projectKey()}|${branch}`;
+  const draw = () => {
+    if (seq !== routeSeq) return;
+    const files = store.list();
+    let pushed = null;
+    try { pushed = JSON.parse(sessionStorage.getItem(pushedKey) || 'null'); } catch { /* none */ }
+    if (!files.length) {
+      return main.replaceChildren(h('div.merge-view.changes-view', pushed ? pushBar(branch, store, pushed, draw)
+        : h('div.empty-state', 'No changes kept here. Ask Claude or Codex for one, or edit a script in the playground, then Add to changes.')));
+    }
+    document.body.classList.add('text-view');
+    main.replaceChildren(renderTextDiff({
+      files: files.map((f) => ({ ...f, actions: [h('button', { onclick: () => { store.discard(f.path); draw(); } }, 'Discard')] })),
+      onOpen: openPath,
+      head: [h('div.merge-head',
+        h('strong', branch),
+        h('span.muted', [meta?.isNew ? `new, from ${meta.from}` : null, 'not pushed'].filter(Boolean).join(' · ')),
+        h('span.spacer'),
+        h('button', { title: 'A patch of every change, for git apply', onclick: (e) => { navigator.clipboard?.writeText(store.patch()); e.target.textContent = 'Copied'; } }, 'Copy as patch'),
+        h('button', { onclick: () => { if (confirm(`Discard every change kept for ${branch}?`)) { store.clear(); draw(); } } }, 'Discard all'),
+        h('button', { onclick: () => writeHash({ file: s.file, rev: CHANGES, ref: branch === log.branches?.current ? null : branch }, true) }, 'See on the canvas')),
+      pushBar(branch, store, null, draw)].filter(Boolean),
+    }));
+  };
+  draw();
+}
+
+/** The branches a pull request can go into: every branch on the remote, the stable ones first. */
+function prTargets() {
+  const names = [...new Set((log.branches?.branches || []).map((b) => b.replace(/^origin\//, '')))];
+  return [...names.filter(isStable), ...names.filter((b) => !isStable(b))];
+}
+
+/** Why a branch cannot take a push from here ('' when it can). */
+const pushBlock = (name) => (!validBranchName(name) ? 'Not a branch name git takes.'
+  : isStable(name) ? `${name} is a stable branch: push to a feature branch and open a pull request into it.` : '');
+
+/** After a push: the branch list again, so its new tip is where the next changes start. */
+async function afterPush(branch, r, target, key) {
+  try { sessionStorage.setItem(key, JSON.stringify({ sha: r.sha, branch: r.branch, title: r.title, target, checkedOut: r.checkedOut })); } catch { /* full */ }
+  log.branches = await adapter.branches();
+  if (branch !== r.branch) return;
+  changesFor(branch).setMeta(null);
+}
+
+/** Push and pull request for the changes kept for `branch` (pushed: the last push from here, once they are gone). */
+function pushBar(branch, store, pushed, redraw) {
+  if (!adapter.push) return null;
+  const key = `mfv.pushed.${projectKey()}|${branch}`;
+  const names = store.list().map((f) => f.path.split('/').pop());
+  const fresh = store.meta?.isNew;
+  return renderPushBar({
+    branch, pushed,
+    // a new branch may still be renamed; not to one that exists
+    nameable: fresh,
+    valid: (n) => pushBlock(n) || (n !== branch && (tipOf(n) || newBranches().includes(n)) ? `${n} exists: pick a new name, or keep ${branch}.` : ''),
+    message: names.length ? `Update ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` and ${names.length - 3} more` : ''}` : '',
+    target: store.meta?.from || log.branches?.default || 'main',
+    branches: prTargets(),
+    push: async (b, message) => {
+      // onto where the branch is now: what someone pushed there since is kept, merged with these changes
+      const once = async () => {
+        const start = b === branch ? startOf(b) : store.meta?.fromSha;
+        if (!start) return { ok: false, message: `Where ${b} starts is not known: reload the page.` };
+        const at = await adapter.at(start);
+        const { files, conflicts } = await rebaseChanges(store.list(), (p) => at.read(p).catch(() => null));
+        if (conflicts.length) {
+          const names = conflicts.map((p) => p.split('/').pop()).join(', ');
+          return { ok: false, message: `Someone changed the same lines of ${names} on ${b} since you edited ${conflicts.length > 1 ? 'them' : 'it'}. Discard your change there and make it again on the branch as it is now.` };
+        }
+        return adapter.push({ branch: b, from: start, fromName: store.meta?.isNew ? store.meta.from : b, files, message });
+      };
+      let r = await once();
+      if (r?.error === 'moved') {
+        log.branches = await adapter.branches();
+        // a new branch's name taken meanwhile: not onto someone else's branch
+        if (fresh && tipOf(b)) return { ok: false, message: `A branch named ${b} was made on the remote meanwhile. Push to another name.` };
+        r = await once();
+      }
+      return r;
+    },
+    prUrl: (b, target, title) => adapter.prUrl(b, target, title),
+    setToken: setWriteToken,
+    onPushed: async (r, target) => {
+      if (r.branch === branch) {
+        await afterPush(branch, r, target, key);
+        store.clear();
+        return redraw();
+      }
+      // pushed under another name: that is where the next changes, and this push's pull request, are
+      await afterPush('', r, target, `mfv.pushed.${projectKey()}|${r.branch}`);
+      const work = `mfv.work.${projectKey()}|`;
+      for (const k of Object.keys(sessionStorage)) if (k.startsWith(work) && sessionStorage.getItem(k) === branch) sessionStorage.setItem(k, r.branch);
+      store.setMeta(null);
+      store.clear();
+      route();
+    },
+    onClose: () => { sessionStorage.removeItem(key); paintChangesButton(); writeHash({ file: readHash().file }, true); },
+    onTarget: (target) => { try { const v = JSON.parse(sessionStorage.getItem(key)); if (v) sessionStorage.setItem(key, JSON.stringify({ ...v, target })); } catch { /* none */ } },
+  });
+}
+
 // ------------------------------------------------------------------ ⌘K
 
 async function showPalette() {
@@ -1588,13 +2108,35 @@ function setupControls() {
     const picked = await pickBranch($('branch'), { branches, current, value: $('branch').dataset.value, currentLabel: hereLabel() });
     if (!picked || picked === $('branch').dataset.value) return;
     const ref = picked === current ? null : picked;
+    const s = readHash();
+    // a merge goes on into the same branch
+    if (s.vs && s.into && s.into !== picked) return mergeInto(s.into, picked);
     const list = await commitList(readHash().file, ref || '');
     const first = firstOf(list);
     if (first) openCommit(first, ref);
   };
+  $('into').onclick = async () => {
+    const s = readHash();
+    const { branches, current } = log.branches;
+    const source = s.ref || current;
+    const picked = await pickBranch($('into'), { branches, current, value: s.into, exclude: [source], currentLabel: hereLabel() });
+    if (picked && picked !== s.into) mergeInto(picked, source);
+  };
+  $('changes-toggle').onclick = () => {
+    const s = readHash();
+    writeHash(s.changes ? { file: s.file, flow: s.flow } : { file: s.file, changes: '1' }, true);
+  };
+  $('merge-toggle').onclick = () => {
+    const s = readHash();
+    writeHash({ file: s.file, flow: s.flow, merge: s.merge ? null : '1' }, true);
+  };
   $('commit-pick').onclick = async () => {
     const picked = await pickCommit($('commit-pick'), { items: commitItems, value: $('commit').value });
     if (picked && picked !== $('commit').value) openCommit(picked);
+  };
+  $('text-toggle').onclick = () => {
+    const s = readHash();
+    writeHash(s.text ? { file: s.file, flow: s.flow } : { file: s.file, text: '1' }, true);
   };
   $('impact-toggle').onclick = () => {
     const s = readHash();
@@ -1651,6 +2193,7 @@ async function open(a) {
   route();
   // what a search of every branch reads, read ahead once the page has drawn
   if (a.warm) setTimeout(() => a.warm(), 4000);
+  if (ask.wasOpen()) ask.open();
 }
 
 async function boot() {
@@ -1686,6 +2229,7 @@ async function boot() {
   setupSidebar();
   setupTheme();
   $('palette-open').onclick = showPalette;
+  setupAsk();
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closePanel();
     if ((e.metaKey || e.ctrlKey) && e.key === 'k') { e.preventDefault(); showPalette(); }
@@ -1693,6 +2237,14 @@ async function boot() {
 
   const session = await extensionSession();
   if (session?.remote) return openRemote(session);
+  // tests on this machine: a repository read from a stand-in for its code host (tools/mock_azure.py), as the extension would
+  if (!session && /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) {
+    const hook = new URLSearchParams(location.hash.slice(1));
+    if (hook.get('remote')) sessionStorage.setItem('mfv.testRemote', JSON.stringify({ url: hook.get('remote'), apiOrigin: hook.get('api') || '' }));
+    if (hook.get('remote') === 'off') sessionStorage.removeItem('mfv.testRemote');
+    const remote = JSON.parse(sessionStorage.getItem('mfv.testRemote') || 'null');
+    if (remote) return openRemote({ remote, link: null });
+  }
   const a = await devServerAdapter('', session?.server).catch(() => null);
   if (a) {
     await open(a);
@@ -1709,13 +2261,21 @@ async function boot() {
 /** What the current branch is: the clone's checked-out one, or the one the page showed (read from the code host). */
 const hereLabel = () => (adapter?.remote ? 'this page' : 'checked out');
 
+const writeTokens = {};   // site -> a token for pushes, given in this browser session (never written to disk)
+async function setWriteToken(site, value) {
+  writeTokens[site] = value;
+  await globalThis.chrome?.storage?.session?.set({ writeTokens }).catch(() => {});
+}
+
 /** A repository read from its code host with the browser's sign-in (Azure DevOps): nothing local is needed. */
 async function openRemote(session) {
   $('main').replaceChildren(h('div.empty-state', 'Loading…'));
   let a;
   try {
-    const { tokens = {} } = await chrome.storage.local.get('tokens');
-    a = await remoteAdapter(session.remote.url, { apiOrigin: session.remote.apiOrigin, dataweave: helperEngine, tokens });
+    const { tokens = {} } = await globalThis.chrome?.storage?.local.get('tokens') ?? {};
+    // tokens given for pushes: this browser session only (chrome.storage.session is memory, gone when it closes)
+    Object.assign(writeTokens, (await globalThis.chrome?.storage?.session?.get('writeTokens').catch(() => ({})))?.writeTokens || {});
+    a = await remoteAdapter(session.remote.url, { apiOrigin: session.remote.apiOrigin, dataweave: helperEngine, tokens, writeTokens });
   } catch (e) {
     if (e.code === 'token') return askToken(e, session);
     const site = /^https?:\/\/[^/]+/.exec(session.remote.url)?.[0];
@@ -1750,8 +2310,152 @@ function askToken(e, session) {
 
 /** Running DataWeave needs the local helper (MuleSoft's engine is a program, not a web page): null without it. */
 async function helperEngine() {
-  const r = await chrome.runtime?.sendNativeMessage?.('mule_flow_viewer.helper', { type: 'dw' }).catch(() => null);
-  return r?.ok ? serverEngine(r) : null;
+  if (!globalThis.chrome?.runtime?.sendNativeMessage) return null;
+  const s = await helperServer();
+  return s ? serverEngine(s) : null;
+}
+
+let helperReply = null;
+/**
+ * The local server Ask and DataWeave talk to: the one serving this clone, else one the helper starts for that alone;
+ * on the dev server, the page's own. refresh: it stopped (they do after 30 idle minutes), ask the helper again.
+ */
+async function helperServer(refresh = false) {
+  if (!refresh && adapter?.server) return adapter.server;
+  if (!globalThis.chrome?.runtime?.sendNativeMessage) return location.protocol === 'chrome-extension:' ? null : { base: '', token: '' };
+  if (refresh || !helperReply) helperReply = chrome.runtime.sendNativeMessage('mule_flow_viewer.helper', { type: 'dw' }).catch(() => null);
+  const r = await helperReply;
+  if (!r?.ok) { helperReply = null; return null; }
+  return { base: r.base, token: r.token };
+}
+
+// ------------------------------------------------------------------ Ask
+
+const RES_DIR = 'src/main/resources/';
+const TEXT_FILE = /\.(xml|dwl|ya?ml|properties|json|raml|csv|txt|md|java|groovy|js|py|sql|wsdl|xsd|html|conf|cfg|env)$/i;
+
+/**
+ * What a question is about, from what the screen shows: {label, paths}, nearest first. A flow brings its file, the
+ * flows it calls (and theirs), its error handlers, the DataWeave its scripts load (and what they import), and the
+ * files of the global configurations it uses. Views of the whole app bring its Mule configuration.
+ */
+function askContext() {
+  if (!project) return null;
+  const p = project;
+  const s = readHash();
+  const paths = [];
+  const add = (path) => { if (path && p.texts.has(path) && !paths.includes(path)) paths.push(path); };
+  const addDwl = (res) => {
+    add(RES_DIR + res);
+    for (const mod of p.dwl.get(res)?.imports || []) { const m = modulePath(mod); if (m) add(RES_DIR + m); }
+  };
+  const flows = [];
+  let label;
+  let note = null;
+  const name = (path) => path.split('/').pop();
+  const hit = s.sel && !s.app && !s.checks && !s.play ? p.byId.get(s.sel) || [...p.globals.values()].find((g) => g.id === s.sel) : null;
+  const where = (n, file) => (n?.line ? `${file}:${n.line}${n.endLine > n.line ? `-${n.endLine}` : ''}` : file);
+  if (hit?.item && hit.flow) {
+    const { item, flow } = hit;
+    const what = item === flow ? `flow ${flow.name}` : `${item.key} "${item.label || item.name || ''}" in flow ${flow.name}`;
+    label = item === flow ? `This flow: ${flow.name}` : `This step: ${item.label || item.key}`;
+    note = `(The developer has selected ${what}, at ${where(item.node, item.file)}. "This" means that.)`;
+    flows.push(flow.name);
+  } else if (hit?.file) {
+    label = `This configuration: ${hit.name || hit.key}`;
+    note = `(The developer has selected the global element ${hit.key} "${hit.name || ''}", at ${where(hit.node, hit.file)}. "This" means that.)`;
+    add(hit.file);
+  } else if (s.app || s.checks || s.play || s.grid || s.search || s.impact || s.text) {
+    label = 'This app';
+    for (const path of p.texts.keys()) if (path.startsWith(MULE_DIR)) add(path);
+    add('pom.xml');
+  } else if (s.flow && p.flows.has(s.flow)) {
+    label = `This flow: ${s.flow}`;
+    note = `(The developer is looking at flow ${s.flow}, at ${where(p.flows.get(s.flow).node, p.flows.get(s.flow).file)}.)`;
+    flows.push(s.flow);
+  } else if (s.dwl) {
+    label = `This script: ${name(s.dwl)}`;
+    addDwl(s.dwl);
+  } else if ((s.props || s.src) && p.texts.has(s.props || s.src)) {
+    label = `This file: ${name(s.props || s.src)}`;
+    add(s.props || s.src);
+  } else if (rendered.file && p.texts.has(rendered.file)) {
+    label = `This file: ${name(rendered.file)}`;
+    add(rendered.file);
+    flows.push(...(p.configFor(rendered.file)?.flows || []).map((f) => f.name).filter(Boolean));
+  } else return null;
+  if (flows.length && p.defaultErrorHandler) flows.push(p.defaultErrorHandler);
+  const seen = new Set();
+  for (let i = 0; i < flows.length && seen.size < 60; i++) {
+    const f = p.flows.get(flows[i]);
+    if (!f || seen.has(f.name)) continue;
+    seen.add(f.name);
+    add(f.file);
+    walkFlow(f, (x) => {
+      if (x.kind === 'flow-ref' && !x.dynamic) flows.push(x.target);
+      if (x.errorHandler?.ref) flows.push(x.errorHandler.ref);
+      const config = x.node?.attrs?.['config-ref'];
+      if (config) {
+        add(p.globals.get(config)?.file);
+        if (x.key === 'apikit:router') flows.push(...p.apikitTargets(config).map((t) => t.flow));
+      }
+      for (const sc of scriptsOf(x)) if (sc.resource) addDwl(sc.resource.replace(/^classpath:\/*/, ''));
+    });
+    if (f.errorHandler?.ref) flows.push(f.errorHandler.ref);
+  }
+  return paths.length ? { label, paths, note } : null;
+}
+
+/** orders.xml:12, src/main/mule/orders.xml:12-14 -> {path, line} of this version's file it names, or null. */
+function resolveRef(text) {
+  const m = /^(.+?)(?::(\d+))?(?:\s?[-–,]\s?\d+)*$/.exec(text.trim());
+  if (!m || !project) return null;
+  const want = m[1].replace(/^\.?\//, '');
+  const keys = [...project.texts.keys()];
+  const path = keys.find((k) => k === want) || keys.find((k) => k.endsWith(`/${want}`));
+  return path ? { path, line: +m[2] || 0 } : null;
+}
+
+function openRef({ path, line }) {
+  if (line) return openHit(path, line);
+  const s = readHash();
+  const res = resourcePath(path);
+  if (project.configFor(path)) writeHash({ file: path }, true);
+  else if (res?.endsWith('.dwl')) openDwl(res);
+  else writeHash({ file: s.file, flow: s.flow, src: path, L: '1' }, true);
+}
+
+function setupAsk() {
+  ask = createAsk({
+    server: helperServer,
+    context: askContext,
+    read: async (path) => project?.texts.get(path) ?? (await project?.read?.(path).catch(() => null)) ?? null,
+    paths: () => (project?.allPaths || [...(project?.texts.keys() || [])]).filter((p) => TEXT_FILE.test(p)).sort(),
+    project: () => ({ key: `${adapter?.remote ? 'host' : 'clone'}:${adapter?.name || ''}`, name: adapter?.name || '', branch: readHash().at || log.branches?.current || '' }),
+    resolveRef,
+    openRef,
+    changes: () => { const b = workBranch(); return b ? changesFor(b) : null; },
+    chooseBranch: (anchor) => chooseWorkBranch(anchor),
+    baseText: (store, path) => branchText(store.branch, path),
+    viewText: (path) => branchText(viewBranch(), path),
+    viewBranch,
+    openChanges: () => writeHash({ file: readHash().file, changes: '1' }, true),
+    setupUrl: location.protocol === 'chrome-extension:' ? chrome.runtime.getURL('setup.html') : null,
+    prefs,
+    onToggle: (on) => $('ask-toggle').classList.toggle('active', on),
+  });
+  $('ask-toggle').onclick = () => ask.toggle();
+}
+
+/** A Web Store update waits while the extension's pages are open: this one offers to apply it. */
+async function updateReady() {
+  const show = (v) => {
+    $('update-ready').hidden = !v;
+    $('update-ready').textContent = v ? `Update to ${v}` : '';
+  };
+  show((await chrome.storage.session.get('updateReady')).updateReady);
+  chrome.storage.onChanged.addListener((c, area) => { if (area === 'session' && c.updateReady) show(c.updateReady.newValue); });
+  $('update-ready').onclick = () => chrome.runtime.reload();
 }
 
 /**
@@ -1768,9 +2472,12 @@ async function extensionSession() {
       if (msg?.type === 'panel-target' && String(msg.windowId) === panelWindow) location.replace(chrome.runtime.getURL('panel.html'));
     });
   }
+  updateReady();
   const p = new URLSearchParams(location.hash.slice(1));
   let key = p.get('s');
-  let fresh = !!key;
+  // keep: opened from the side panel in a tab, where it was (not the page's link again)
+  let fresh = !!key && !p.get('keep');
+  p.delete('keep');
   if (key) {
     p.delete('s');
     window.history.replaceState(null, '', `#${p}`);
@@ -1779,6 +2486,16 @@ async function extensionSession() {
     key = sessionStorage.getItem('mfv.session');
   }
   if (!key) return null;
+  if (panelWindow) {
+    $('open-tab').hidden = false;
+    $('open-tab').onclick = async () => {
+      const here = new URLSearchParams(location.hash.slice(1));
+      here.set('s', key);
+      here.set('keep', '1');
+      await chrome.tabs.create({ url: chrome.runtime.getURL(`viewer/index.html#${here}`) });
+      chrome.sidePanel.close?.({ windowId: +panelWindow }).catch(() => {});
+    };
+  }
   const data = (await chrome.storage.session.get(key))[key];
   if (!data) return null;
   if (!fresh) return { server: data.server, reply: data.reply, remote: data.remote };

@@ -50,6 +50,7 @@ export function header(icon, title, subtitle, ctx) {
   return h('header.details-head',
     h('img', { src: icon, alt: '' }),
     h('div', h('h2', title), h('div.muted.mono', subtitle)),
+    ctx.onAsk ? h('button.ask-step', { title: 'Ask Claude Code or Codex about this', onclick: ctx.onAsk }, 'Ask') : null,
     ctx.toggleWide ? h('button.close.wide-toggle', { title: 'Full window (Esc to leave)', onclick: ctx.toggleWide }) : null,
     h('button.close', { title: 'Close', onclick: ctx.close }, '×'));
 }
@@ -157,7 +158,7 @@ function scriptSections(p, ctx) {
 
 /** A module that only declares functions has no body to run. */
 const runnable = (text) => /^\s*---\s*$/m.test(text) || !/^\s*%dw/m.test(text);
-const runner = (text, key, ctx, sites, opts) => (ctx.engine ? renderRunner(text, key, ctx, sites.filter((s) => s.flow), opts) : null);
+const runner = (text, key, ctx, sites, opts) => (ctx.engine || ctx.openPlayground ? renderRunner(text, key, ctx, sites.filter((s) => s.flow), opts) : null);
 
 function dependencies(text, ctx) {
   const imports = dwImports(text);

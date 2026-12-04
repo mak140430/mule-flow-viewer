@@ -8,7 +8,8 @@ import { githubRepo, githubHost } from './github.js';
 import { gitlabRepo, gitlabHost } from './gitlab.js';
 import { bitbucketRepo, bitbucketHost } from './bitbucket.js';
 
-// opts.tokens: {site: token} the user saved (GitHub only: its API ignores the browser's sign-in)
+// opts.tokens: {site: token} the user saved (GitHub only: its API ignores the browser's sign-in); opts.writeTokens:
+// {site: token} given for this browser session only, for pushes the browser's sign-in cannot make
 const HOSTS = [
   { match: azureRepo, make: azureHost },
   { match: githubRepo, make: (loc, opts) => githubHost(loc, { ...opts, token: opts.tokens?.['github.com'] || '' }) },

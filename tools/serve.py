@@ -7,7 +7,7 @@
 Every /api/ request must name this server in Host (DNS rebinding) and, with --token, carry the token
 (X-MFV-Token header, or ?token= for download links). With --token only the API is served: the extension has the pages.
 
-GET /api/project[?rev=]           -> {"name", "files": [project-relative paths]}
+GET /api/project[?rev=]           -> {"name", "files": [project-relative paths]}; &ids=1 (with rev): also "ids": {path: blob id}
 GET /api/file?path=<rel>[&rev=]   -> file text (only paths inside the project)
 GET /api/branches                 -> {"current", "default", "branches": [local and remote, most recent first], "tags": [newest first],
                                      "tips": {branch or tag: sha}}
@@ -24,6 +24,15 @@ GET  /api/dw                      -> {"available", "version"} of the local DataW
 POST /api/dw/input?ext=json       -> {"id"}: a large input saved to disk (raw body)
 POST /api/dw/run                  -> {ok, output, size, truncated, outputId, ms, error}: see dw_runner.py
 GET  /api/dw/output?id=           -> the full output of a run
+GET  /api/ai                      -> {"providers": [{id, name, installed, version, models}]}: Claude Code and Codex (ai_runner.py)
+POST /api/ai/warm  {provider, chat, model} -> {ok, models}: starts that chat, so the first question does not wait for it
+POST /api/ai/ask   {provider, chat, model, effort, text, files, history, project} -> the answer as JSON lines while it is written
+POST /api/ai/prime {provider, chat, model, files, history, project} -> {ok, primed, ms}: the chat reads the files
+                   of what is on screen before any question (nothing to do when it has them already)
+POST /api/ai/stop  {provider, chat} -> {"ok"}
+POST /api/git/push {branch, from, files, message, merge?} -> {ok, sha, branch, pushed, ...} | {ok: false, error, message}:
+                   a commit on a feature branch (never a stable one), pushed with the user's git (git_push.py)
+GET  /api/git/pr?branch=&target=&title= -> {"url"}: the code host's page that opens that pull request (null: unknown host)
 everything else                   -> static files of this repository
 
 rev is a commit (sha, optionally ^ or ~N); without it the working tree is read.
@@ -47,6 +56,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from dw_runner import Runner
+from ai_runner import Assistant, feature_on
+import git_push
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKIP = {".git", "target", "node_modules", ".mule", ".idea", ".vscode", ".settings"}
@@ -321,9 +332,10 @@ def library_files(g, a, v):
     return {"files": files}
 
 
-def make_handler(project, runner, state):
+def make_handler(project, runner, state, assistant=None):
     """state: {"hosts": names this server answers to, set once it is bound; "token"; "last": time of the last request}"""
     blobs = Blobs(project) if project else None
+    push_lock = threading.Lock()   # one push at a time
     token = state.get("token")
 
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -351,6 +363,22 @@ def make_handler(project, runner, state):
             self.end_headers()
             self.wfile.write(data)
 
+        def _stream(self, events, gone):
+            """JSON lines as they come; gone(): the page stopped reading (closed, or Stop)."""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            try:
+                for ev in events:
+                    self.wfile.write((json.dumps(ev) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                    state["last"] = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError):
+                gone()
+            finally:
+                events.close()
+            self.close_connection = True
+
         def _allowed(self, url):
             """Host must be this server (a rebound DNS name is not); with a token, the token; without, same origin."""
             state["last"] = time.monotonic()
@@ -377,6 +405,27 @@ def make_handler(project, runner, state):
                 except ValueError:
                     return self._send(400, "bad request", "text/plain")
                 return self._send(200, json.dumps(runner.run(req)), "application/json")
+            if url.path == "/api/git/push" and project and self.headers.get("Content-Type", "").startswith("application/json"):
+                try:
+                    req = json.loads(self.rfile.read(length))
+                except ValueError:
+                    return self._send(400, "bad request", "text/plain")
+                with push_lock:
+                    return self._send(200, json.dumps(git_push.push(project, req)), "application/json")
+            if url.path.startswith("/api/ai/") and assistant and self.headers.get("Content-Type", "").startswith("application/json"):
+                try:
+                    req = json.loads(self.rfile.read(length))
+                except ValueError:
+                    return self._send(400, "bad request", "text/plain")
+                if url.path == "/api/ai/warm":
+                    return self._send(200, json.dumps(assistant.warm(req)), "application/json")
+                if url.path == "/api/ai/prime":
+                    return self._send(200, json.dumps(assistant.prime(req)), "application/json")
+                if url.path == "/api/ai/stop":
+                    assistant.stop(req)
+                    return self._send(200, json.dumps({"ok": True}), "application/json")
+                if url.path == "/api/ai/ask":
+                    return self._stream(assistant.ask(req), lambda: assistant.stop(req))
             return self._send(404, "not found", "text/plain")
 
         def do_GET(self):
@@ -388,7 +437,10 @@ def make_handler(project, runner, state):
             if not self._allowed(url):
                 return self._send(403, "forbidden", "text/plain")
             if url.path == "/api/dw":
-                return self._send(200, json.dumps(runner.info()), "application/json")
+                # switched off on the setup page: as if not installed
+                return self._send(200, json.dumps(runner.info() if feature_on("dw") else {"available": False}), "application/json")
+            if url.path == "/api/ai" and assistant:
+                return self._send(200, json.dumps(assistant.info()), "application/json")
             if url.path == "/api/dw/output":
                 path = runner.file(urllib.parse.parse_qs(url.query).get("id", [""])[0])
                 if not path:
@@ -406,12 +458,18 @@ def make_handler(project, runner, state):
             if not project or (rev and not REV.match(rev)):
                 return self._send(404, "not found", "text/plain")
             if url.path == "/api/project":
-                if rev:
+                ids = None
+                if rev and query.get("ids"):
+                    # "<mode> <type> <id>\t<path>": the blob ids too, so a merge reads only the files that differ
+                    entries = [e.split("\t", 1) for e in (git(project, "ls-tree", "-r", "-z", rev) or "").split("\0") if "\t" in e]
+                    ids = {path: meta.split()[2] for meta, path in entries}
+                    files = sorted(ids)
+                elif rev:
                     listing = git(project, "ls-tree", "-r", "--name-only", "-z", rev)
                     files = sorted(f for f in (listing or "").split("\0") if f)
                 else:
                     files = list_files(project)
-                body = json.dumps({"name": os.path.basename(project.rstrip("/")), "files": files})
+                body = json.dumps({"name": os.path.basename(project.rstrip("/")), "files": files, **({"ids": ids} if ids is not None else {})})
                 return self._send(200, body, "application/json")
             if url.path == "/api/branches":
                 return self._send(200, json.dumps(branches(project)), "application/json")
@@ -441,6 +499,9 @@ def make_handler(project, runner, state):
             if url.path == "/api/library":
                 body = library_files(*(query.get(k, [""])[0] for k in ("g", "a", "v")))
                 return self._send(200, json.dumps(body), "application/json") if body else self._send(404, "not found", "text/plain")
+            if url.path == "/api/git/pr":
+                return self._send(200, json.dumps({"url": git_push.pr_url(project, query.get("branch", [""])[0], query.get("target", [""])[0],
+                                                                         query.get("title", [""])[0])}), "application/json")
             if url.path == "/api/merge-base":
                 a, b = query.get("a", [""])[0], query.get("b", [""])[0]
                 if not (REV.match(a) and REV.match(b)):
@@ -485,11 +546,13 @@ def main():
     project = os.path.abspath(args.project) if args.project else None
     runner = Runner(args.dw_heap, args.dw_timeout)
     atexit.register(runner.close)
+    assistant = Assistant()
+    atexit.register(assistant.close)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     state = {"hosts": set(), "token": args.token, "last": time.monotonic()}
     # a project's files are read all at once: room for that many waiting connections (the default is 5)
     http.server.ThreadingHTTPServer.request_queue_size = 128
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(project, runner, state))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(project, runner, state, assistant))
     port = server.server_address[1]
     state["hosts"] = {f"127.0.0.1:{port}", f"localhost:{port}"}
     if args.idle_exit:
@@ -497,6 +560,7 @@ def main():
             while time.monotonic() - state["last"] < args.idle_exit:
                 time.sleep(15)
             runner.close()
+            assistant.close()
             os._exit(0)
         threading.Thread(target=watch, daemon=True).start()
     if args.ready_json:

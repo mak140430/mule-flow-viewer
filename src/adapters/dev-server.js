@@ -4,6 +4,7 @@
 // at(rev) -> the same contract at that commit, versions(path) -> every version of one file (element-history.js),
 // search(q) -> lines with q on every branch, log(from, to) -> commits between two points,
 // libraries(rev?) / library(g, a, v) / libraryVersions(g, a) -> Mule plugins the project uses and their files,
+// push(req) / prUrl(branch, target, title) -> a commit on a feature branch, the page that opens its pull request,
 // and dataweave() -> a local engine for runner.js.
 // server: {base, token} for a server the extension's helper started (base 'http://127.0.0.1:PORT'); by default the
 // page's own origin, as when serve.py serves the viewer.
@@ -25,6 +26,8 @@ export async function devServerAdapter(rev = '', server = {}) {
     name,
     rev,
     list: async () => files,
+    // path -> blob id at a commit: the same id is the same text (merge.js reads only what differs)
+    ids: rev ? async () => new Map(Object.entries((await getJson(`/api/project?${q}&ids=1`)).ids || {})) : undefined,
     read: async (path) => {
       const r = await fetch(`/api/file?path=${encodeURIComponent(path)}&${q}`);
       if (!r.ok) throw new Error(`${path}: ${r.status}`);
@@ -56,6 +59,14 @@ export async function devServerAdapter(rev = '', server = {}) {
     library: (g, a, v) => getJson(`/api/library?g=${encodeURIComponent(g)}&a=${encodeURIComponent(a)}&v=${encodeURIComponent(v)}`).then((r) => r.files),
     libraryVersions: (g, a) => getJson(`/api/library-versions?g=${encodeURIComponent(g)}&a=${encodeURIComponent(a)}`).then((r) => r.versions),
     at: (other) => devServerAdapter(other, server),
+    // a commit of kept changes pushed to a feature branch with the user's git (tools/git_push.py)
+    push: async (req) => {
+      const r = await fetch('/api/git/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(req) });
+      return r.ok ? r.json() : { ok: false, message: `The push failed: ${r.status}` };
+    },
+    prUrl: (branch, target, title = '') => getJson(`/api/git/pr?branch=${encodeURIComponent(branch)}&target=${encodeURIComponent(target)}&title=${encodeURIComponent(title)}`).then((r) => r.url),
+    // what Ask talks to
+    server: { base, token: server.token || '' },
     dataweave: () => dataweaveEngine(fetch, base, server.token),
   };
 }
