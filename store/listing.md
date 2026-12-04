@@ -38,8 +38,11 @@ Open a Mule 4 project's page on Azure DevOps, GitHub, GitLab or Bitbucket (a fil
 - Overview: every endpoint with the errors it can return and the HTTP status for each, the systems the app calls, properties side by side per environment, and which apps use old versions of a shared library.
 - Copy or save any flow as an image (PNG or SVG) for documents.
 - Search all branches, release notes as Markdown, and secure:: properties decrypted with your key, which never leaves the tab.
+- Merge preview: every conflict between two branches with both sides; choose, edit, and see the result on the canvas.
+- Changes to a feature branch: edit a script in the Playground (or take an edit from Ask), review it as a diff, push it as one commit to a feature branch, and open the pull request on your code host's own page. Nothing is ever pushed to main, develop, qa, prod or release branches.
+- Text view: every change as plain text, file by file, usable even on very large diffs.
 
-Optional: the free local helper (Python 3.8+) runs DataWeave scripts on your computer, and opens repositories on self-hosted servers from your clones. Your code goes only between your browser and your code host.
+Optional: the free local helper (Python 3.8+) runs DataWeave scripts on your computer, opens repositories on self-hosted servers from your clones, pushes from your clone with your own git, and lets you ask Claude Code or Codex (if you have them) about the project. Your code goes only between your browser, your code host and your own computer.
 
 **Category:** Developer Tools
 **Language:** English
@@ -65,10 +68,10 @@ To retake them: `python3 tools/demo/make_demo_repo.py <folder>/orders-api`, then
 **Permission justifications:**
 - `activeTab`: when you click the button, read the current tab's URL, selected text and visible header text, to find which repository, file, lines or pull request it shows. Only on that click and only for that tab.
 - `scripting`: runs one small read-only function in the current tab when you click the button, to read its URL, selected text and header text. It never changes the page.
-- `nativeMessaging`: talk to the optional local helper program, which runs DataWeave scripts and, for code hosts not read directly, finds your clone and starts a server for it on your computer.
-- `storage`: remember your settings (folders with your clones, theme) and hand the page (and the local server's address, if any) to the viewer tab.
+- `nativeMessaging`: talk to the optional local helper program, which runs DataWeave scripts, pushes changes from your clone with your own git, passes your questions to Claude Code or Codex installed on your computer, and, for code hosts not read directly, finds your clone and starts a server for it on your computer.
+- `storage`: remember your settings (folders with your clones, theme), hand the page (and the local server's address, if any) to the viewer tab, and keep a write token you enter for pushing in memory for this browser session only (`chrome.storage.session`).
 - `contextMenus`: the "Open in Mule Flow Viewer" item on the page's right-click menu.
-- Host permissions `https://dev.azure.com/*`, `https://*.visualstudio.com/*`, `https://gitlab.com/*`, `https://bitbucket.org/*`, `https://api.github.com/*`: the viewer reads the repository you opened (files, branches, commits), its libraries and the other repositories of the same owner (for "used by") from that host's API, signed in as you are in this browser (GitHub: with the read-only token you give it). Only read requests, only after your click.
+- Host permissions `https://dev.azure.com/*`, `https://*.visualstudio.com/*`, `https://gitlab.com/*`, `https://bitbucket.org/*`, `https://api.github.com/*`: the viewer reads the repository you opened (files, branches, commits), its libraries and the other repositories of the same owner (for "used by") from that host's API, signed in as you are in this browser (GitHub: with the read-only token you give it). Only read requests after your click; the one write is when you press Push: one commit to a feature branch you named (never a stable branch, never forced), with your browser sign-in where the host allows it or a token you enter for that session.
 - Host permission `http://127.0.0.1/*`: the optional helper's server on your own computer.
 
 **Remote code:** "No, I am not using remote code". All code is in the package.
