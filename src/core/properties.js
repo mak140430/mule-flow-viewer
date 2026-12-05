@@ -1,11 +1,16 @@
 // Mule configuration-properties files flattened to dotted keys, e.g. `pr.file.path.full`.
 // Covers the YAML Mule projects actually use: nested maps, scalars, quotes, comments.
 
+const YAML_ESC = { n: '\n', t: '\t', r: '\r', '"': '"', '\\': '\\', '/': '/', 0: '\0' };
 const unquote = (v) => {
   v = v.trim();
-  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) return v.slice(1, -1);
+  // "…" takes backslash escapes, '…' only '' for a quote; an escape YAML does not know is kept as written
+  if (v.length > 1 && v.startsWith('"') && v.endsWith('"')) return v.slice(1, -1).replace(/\\(.)/g, (m, c) => YAML_ESC[c] ?? m);
+  if (v.length > 1 && v.startsWith("'") && v.endsWith("'")) return v.slice(1, -1).replace(/''/g, "'");
   return v.replace(/\s+#.*$/, '');
 };
+
+const PROP_ESC = { n: '\n', t: '\t', r: '\r', f: '\f' };
 
 export function parseYaml(text) {
   const out = {};
@@ -29,7 +34,8 @@ export function parseProperties(text) {
   const out = {};
   text.split(/\r?\n/).forEach((raw, i) => {
     const m = /^\s*([^#!=:\s][^=:]*?)\s*[=:]\s*(.*)$/.exec(raw);
-    if (m) out[m[1]] = { value: m[2], line: i + 1 };
+    // Java properties: a backslash takes the next character as it is (\\n, \\t: their control characters)
+    if (m) out[m[1]] = { value: m[2].replace(/\\(.)/g, (_, c) => PROP_ESC[c] ?? c), line: i + 1 };
   });
   return out;
 }

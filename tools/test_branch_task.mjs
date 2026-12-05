@@ -29,6 +29,15 @@ eq('default name, feature merged', taskBranchName({ from: 'origin/qa', merge: 'f
 eq('asked name kept', taskBranchName({ from: 'qa', merge: 'main', name: 'feature/z' }), 'feature/z');
 eq('describe', describeTask({ from: 'origin/qa', merge: 'main' }, 'feature/z'), 'New branch feature/z from qa → merge main → suggest a fix for each conflict → you review, then push');
 
+eq('push to origin is no name', p('create a branch from feature/123-qa, pull latest qa, resolve conflicts and push it to origin').name, null);
+eq('pull request is no pull', p('create a branch from feature/123-qa and open a pull request into qa'), { from: 'feature/123-qa', merge: null, name: null, push: false, unknown: [] });
+eq('merge request is no merge', p('create a branch from feature/123-qa and raise a merge request').merge, null);
+eq('merge it into qa: no merge here', p('create a branch from feature/123-qa and merge it into qa').merge, null);
+eq('question: how', p('how do I create a branch from qa?'), null);
+eq('question: what', p('what is new on the branch from feature/123-qa?'), null);
+eq('can you: a task', p('can you create a branch from qa').from, 'qa');
+eq('update the README: no merge', p('create a branch from qa and update the README'), { from: 'qa', merge: null, name: null, push: false, unknown: [] });
+eq('taken name said', p('create branch feature/123-qa from qa').taken, 'feature/123-qa');
 const hint = (t) => branchTaskHint(t, B);
 eq('hint: a task', !!hint('create a branch from qa')?.task, true);
 eq('hint: merge into', hint('merge qa into feature/123-qa and push'), { example: 'create a branch from feature/123-qa, pull qa, resolve conflicts and push it', ready: true });

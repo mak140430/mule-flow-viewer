@@ -491,44 +491,53 @@ export function createAsk(ctx) {
     const r = ctx.branchTask?.hint(input.value);
     taskHint.hidden = !r;
     if (!r) return taskHint.replaceChildren();
-    if (r.task) return taskHint.replaceChildren(h('span', 'Runs as a branch task'));
+    if (r.task) return taskHint.replaceChildren(h('span', r.label || 'Runs as a branch task'));
     const use = () => { input.value = r.example; grow(); paintTaskHint(); input.focus(); };
     taskHint.replaceChildren(h('span.muted', 'Goes to the assistant as a question. As a branch task: '),
       h('button.link.mono', { title: r.ready ? 'Use these words' : 'Use these words, then name the branch', onclick: use }, r.example));
   }
 
-  async function send(raw, { asQuestion = false } = {}) {
+  let sending = false;   // from Enter to the answers starting: a second Enter meanwhile is not a second question
+
+  /** fromInput: the text is the box's (cleared once sent). -> whether it was taken (a task, or a question sent). */
+  async function send(raw, { asQuestion = false, fromInput = true } = {}) {
     const text = raw.trim();
     const who = chosen();
-    if (!text || running.size) return;
+    if (!text || running.size || sending) return false;
+    const clear = () => { if (fromInput) { input.value = ''; grow(); paintTaskHint(); } };
     // a branch task ("create a branch from X, pull Y, ..."): run by the viewer, not answered by a model
     const task = !asQuestion && ctx.branchTask?.parse(text);
     if (task) {
       chat.turns.push({ q: text, task, answers: {} });
-      input.value = '';
-      grow();
+      clear();
       render();
       scrollDown(true);
       save();
-      return;
+      return true;
     }
-    if (!who.length) return;
-    await tagTyped(text);
-    const history = historyFor(who[0].id);
-    const turn = { q: text, label: contextLabel(), answers: Object.fromEntries(who.map((p) => [p.id, { text: '', streaming: true }])) };
-    chat.turns.push(turn);
-    input.value = '';
-    grow();
-    paintTaskHint();
-    render();
-    scrollDown(true);
-    const files = await gather();
-    const { name, branch } = ctx.project();
-    // where the developer is (the step selected): said to the model, not shown
-    const note = !autoOff && ctx.context()?.note;
-    const body = { text: note ? `${note}\n\n${text}` : text, files, history, project: { name, branch } };
+    if (!who.length) return false;
+    sending = true;
+    let turn;
+    let body;
+    try {
+      await tagTyped(text);
+      turn = { q: text, label: contextLabel(), answers: Object.fromEntries(who.map((p) => [p.id, { text: '', streaming: true }])) };
+      const history = historyFor(who[0].id);
+      chat.turns.push(turn);
+      clear();
+      render();
+      scrollDown(true);
+      const files = await gather();
+      const { name, branch } = ctx.project();
+      // where the developer is (the step selected): said to the model, not shown
+      const note = !autoOff && ctx.context()?.note;
+      body = { text: note ? `${note}\n\n${text}` : text, files, history, project: { name, branch } };
+    } finally {
+      sending = false;
+    }
     await Promise.all(who.map((p) => answer(p.id, turn.answers[p.id], { ...body, model: p.model, effort: effort() })));
     save();
+    return true;
   }
 
   async function answer(provider, a, body) {
@@ -724,7 +733,12 @@ export function createAsk(ctx) {
   function turnView(t) {
     if (t.task) {
       // asked as a question after all: the turn goes, and the model answers it
-      const asQuestion = () => { chat.turns.splice(chat.turns.indexOf(t), 1); send(t.q, { asQuestion: true }); };
+      const asQuestion = async () => {
+        const i = chat.turns.indexOf(t);
+        if (i < 0 || running.size || sending || !chosen().length) return;
+        chat.turns.splice(i, 1);
+        if (!await send(t.q, { asQuestion: true, fromInput: false })) { chat.turns.splice(i, 0, t); render(); }
+      };
       return h('div.ask-turn',
         h('div.ask-q', h('div.ask-q-text', t.q)),
         ctx.branchTask?.view(t.task, asQuestion) || h('p.muted', 'Branch tasks need a branch view.'));
@@ -868,6 +882,8 @@ export function createAsk(ctx) {
   }
 
   return {
+    /** A chat of a caller's own (run()'s) is done with: its process on the helper ends now, not ten minutes later. */
+    endChat(chatId) { for (const p of installed()) call('/api/ai/stop', { provider: p.id, chat: chatId }).catch(() => {}); },
     toggle: () => (el.hidden || mode === 'min' ? open() : close()),
     open,
     /** Ask about what is selected: the window opens (or comes back from a bar) ready to type. */
@@ -898,5 +914,7 @@ export function createAsk(ctx) {
     run,
     /** Who would answer run(): "Claude Code" or "Codex", or '' when neither can. */
     who: () => { const w = chosen()[0]; return w ? providerName(w.id) : ''; },
+    /** Asks the helper which assistants are installed, when not known yet (then who() can say). */
+    async ready() { if (!status || status.problem) await check(); },
   };
 }

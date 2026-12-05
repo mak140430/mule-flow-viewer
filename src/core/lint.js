@@ -22,11 +22,25 @@ export const isRead = (key, used, prefixes) => used.has(key) || prefixes.some((p
 /** Whether the project is a library (a mule-plugin others depend on): its flows are called from elsewhere. */
 export const isLibrary = (project) => /<classifier>\s*mule-plugin\s*<\/classifier>/.test(project.texts.get('pom.xml') || '');
 
-/** (path) -> whether a property file is read by a secure-properties configuration (its values are encrypted). */
-export function secureFileTest(project) {
-  const files = new Set(project.configs.flatMap((c) => c.globals.filter((g) => g.node.local === 'config' && /secure/.test(g.key)).map((g) => g.node.attrs.file || '')));
+/** (path) -> whether a property file is read by one of the global elements `pick` takes (their `file` attributes). */
+function fileTest(project, pick) {
+  const files = new Set(project.configs.flatMap((c) => c.globals.filter(pick).map((g) => g.node.attrs.file || '')));
   const res = [...files].filter(Boolean).map((f) => new RegExp(`^src/main/resources/${f.replace(/[.*+?^()|[\]\\]/g, '\\$&').replace(/\$\{[^}]*\}/g, '[^/]+')}$`));
-  return (path) => res.some((re) => re.test(path));
+  return Object.assign((path) => res.some((re) => re.test(path)), { declared: res.length > 0 });
+}
+
+/** (path) -> whether a property file is read by a secure-properties configuration (its values are encrypted). */
+export const secureFileTest = (project) => fileTest(project, (g) => g.node.local === 'config' && /secure/.test(g.key));
+
+/**
+ * (path) -> whether a file is one of the app's plain property files: read by a <configuration-properties>, or, in a
+ * project that declares none, any under src/main/resources but its API specs and examples.
+ */
+export function plainPropertyFileTest(project) {
+  const read = fileTest(project, (g) => g.node.local === 'configuration-properties');
+  const secure = secureFileTest(project);
+  if (read.declared) return (path) => read(path) && !secure(path);
+  return (path) => path.startsWith('src/main/resources/') && !/^src\/main\/resources\/(api|examples?|schemas?|exchange_modules)\//.test(path) && !secure(path);
 }
 
 function visit(node, fn) {

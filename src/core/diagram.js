@@ -37,7 +37,23 @@ const collapsed = (svg) => {
   return !box || (Number(box[1]) < 20 && Number(box[2]) < 20);
 };
 
-async function draw(text, dark) {
+// Model output, so drawn with nothing it could restyle or point elsewhere: init directives and front matter go,
+// and so do CSS url(...) values (the page would fetch them: an address seen is a visit told)
+export function safeDiagram(text) {
+  return String(text)
+    .replace(/^\s*---\n[\s\S]*?\n---\s*\n/, '')
+    .replace(/%%\{[\s\S]*?\}%%/g, '')
+    .replace(/url\s*\([^)]*\)/gi, 'none');
+}
+
+let queue = Promise.resolve();   // one draw at a time: initialize() is global, and a draw awaits between it and render()
+function draw(text, dark) {
+  const run = queue.then(() => drawNow(safeDiagram(text), dark));
+  queue = run.catch(() => {});
+  return run;
+}
+
+async function drawNow(text, dark) {
   const mermaid = await library();
   await laidOut();
   const want = dark ? 'dark' : 'default';
@@ -45,7 +61,10 @@ async function draw(text, dark) {
     // fonts named, not system-ui: a PNG of the diagram is drawn as an image, which knows installed fonts by name only,
     // and its labels must fit the boxes measured here
     // labels wrap at 240px, not 120: hosts and paths have no spaces to wrap at, and would overflow their boxes
+    // secure: keys a diagram's own text may not change (Mermaid's own, and the styling ones)
     mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: want, fontFamily: FONTS, flowchart: { wrappingWidth: 240 },
+      maxEdges: 2000, maxTextSize: 200000,
+      secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges', 'themeCSS', 'themeVariables', 'fontFamily', 'altFontFamily', 'darkMode'],
       ...(dark ? { themeVariables: { edgeLabelBackground: '#23262d' } } : {}) });
     theme = want;
   }
@@ -78,12 +97,14 @@ async function savePng(shown, background) {
   const img = new Image();
   img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(svg))}`;
   await img.decode();
-  const scale = 2;
   const pad = 16;
+  // twice its size, unless that is more than a canvas takes (a side over 32,767 px, or ~268M pixels)
+  const scale = Math.min(2, 32767 / (w + pad * 2), 32767 / (ht + pad * 2), Math.sqrt(268e6 / ((w + pad * 2) * (ht + pad * 2))));
   const canvas = document.createElement('canvas');
   canvas.width = Math.ceil((w + pad * 2) * scale);
   canvas.height = Math.ceil((ht + pad * 2) * scale);
   const g = canvas.getContext('2d');
+  if (!g) throw new Error('The diagram is too big for a PNG.');
   g.fillStyle = background;
   g.fillRect(0, 0, canvas.width, canvas.height);
   g.drawImage(img, pad * scale, pad * scale, w * scale, ht * scale);
@@ -113,7 +134,11 @@ export function renderDiagram(text, codeBlock, copy) {
     toggle.textContent = code.hidden ? 'Text' : 'Diagram';
   } }, 'Text');
   const save = h('button.md-copy', { title: 'Save the diagram as a PNG image', hidden: true, onclick: async () => {
-    try { await savePng(view.querySelector('svg'), getComputedStyle(box).backgroundColor); } catch (e) { save.title = String(e?.message || e); }
+    try { await savePng(view.querySelector('svg'), getComputedStyle(box).backgroundColor); } catch (e) {
+      save.textContent = 'PNG failed';
+      save.title = String(e?.message || e);
+      setTimeout(() => { save.textContent = 'PNG'; save.title = 'Save the diagram as a PNG image'; }, 4000);
+    }
   } }, 'PNG');
   const box = h('div.md-diagram', h('div.md-diagram-actions', toggle, save, copy ? h('button.md-copy', { title: 'Copy the Mermaid text', onclick: () => copy(text) }, 'Copy') : null), view, code);
   let shown = '';
@@ -127,6 +152,7 @@ export function renderDiagram(text, codeBlock, copy) {
       const p = draw(text, dark);
       p.catch(() => {});
       drawn.set(key, p);
+      if (drawn.size > 60) drawn.delete(drawn.keys().next().value);   // the oldest drawing goes
     }
     drawn.get(key).then((svg) => {
       if (document.documentElement.dataset.theme !== (dark ? 'dark' : 'light') && shown) return;   // changed again meanwhile

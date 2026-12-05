@@ -16,18 +16,28 @@ export const ask = (msg) => chrome.runtime.sendNativeMessage(HOST, msg)
  * where: {index, openerTabId} for a new tab, {replace: tabId} to load it in that tab, {self: true} to load it in this
  * page (the side panel has no tab), or {urlOnly: true} to only return its URL.
  */
+// what each open hands the viewer, kept for the session: the last ones only, or the session's 10 MB fill up
+const KEEP_OPENS = 30;
+async function handOver(key, value) {
+  const { opens = [] } = await chrome.storage.session.get({ opens: [] });
+  const keep = [...opens, key];
+  const drop = keep.splice(0, Math.max(0, keep.length - KEEP_OPENS));
+  if (drop.length) await chrome.storage.session.remove(drop);
+  await chrome.storage.session.set({ [key]: value, opens: keep });
+}
+
 export async function openPage(page, where = {}) {
   const key = crypto.randomUUID();
   let ok = true;
   if (readsDirectly(page.url)) {
     // read in the viewer with the browser's own sign-in (apiOrigin: tests' stand-in for the host)
-    await chrome.storage.session.set({ [key]: { ...page, link: page.url, remote: { url: page.url, apiOrigin: page.apiOrigin || '' } } });
+    await handOver(key, { ...page, link: page.url, remote: { url: page.url, apiOrigin: page.apiOrigin || '' } });
   } else {
     const { roots } = await chrome.storage.sync.get(DEFAULTS);
     const reply = await ask({ type: 'open', url: page.url, title: page.title, text: page.text || '', roots });
     ok = reply.ok;
     // handed over by key, so the token never appears in a URL or the history
-    await chrome.storage.session.set({ [key]: { ...page, link: page.url, server: reply.ok ? { base: reply.base, token: reply.token } : null, reply } });
+    await handOver(key, { ...page, link: page.url, server: reply.ok ? { base: reply.base, token: reply.token } : null, reply });
   }
   const url = chrome.runtime.getURL(ok ? `viewer/index.html#s=${key}` : `setup.html#s=${key}`);
   if (where.urlOnly) return url;

@@ -174,6 +174,22 @@ export function bitbucketHost(loc, { fetch: rawFetch = globalThis.fetch.bind(glo
 
     prUrl: (branch, target) => `https://bitbucket.org/${enc(loc.workspace)}/${enc(loc.repo)}/pull-requests/new?source=${enc(branch)}&dest=${enc(target)}`,
 
+    /** A comment on the page's pull request at a line of a file's new version. -> {inline} */
+    async comment({ path, line, body }) {
+      const id = loc.rest[0] === 'pull-requests' && /^\d+$/.test(loc.rest[1] || '') ? loc.rest[1] : null;
+      if (!id) throw new Error('Not a pull request page.');
+      const t = writeTokens[tokenSite];
+      const need = 'an API token with write:pullrequest:bitbucket (entered as email:token), or a repository access token with Pull requests: Write';
+      if (!t) throw needToken('Bitbucket takes comments from here only with a token.', tokenSite, tokenUrl, need);
+      const r = await limit(() => fetch(`${base}/pullrequests/${id}/comments`, { method: 'POST', credentials: 'omit',
+        body: JSON.stringify({ content: { raw: body }, ...(line ? { inline: { path, to: line } } : {}) }),
+        headers: { 'Content-Type': 'application/json', Authorization: t.includes(':') ? `Basic ${btoa(t)}` : `Bearer ${t}` } }));
+      if (r.status === 401 || r.status === 403) throw needToken('Bitbucket refused the token for comments.', tokenSite, tokenUrl, need);
+      const json = await r.json().catch(() => null);
+      if (!r.ok) throw new Error(`Bitbucket answered ${r.status}${json?.error?.message ? `: ${json.error.message}` : ''}`);
+      return { inline: !!line };
+    },
+
     async pullRequest() {
       if (loc.rest[0] !== 'pull-requests' || !/^\d+$/.test(loc.rest[1] || '')) return null;
       const p = await call(`${base}/pullrequests/${loc.rest[1]}`);

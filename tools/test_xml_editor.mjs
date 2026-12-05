@@ -20,7 +20,7 @@ eq('element name', labels(suggestFor('<flow name="x">\n  <log', data)), ['logger
 eq('element: prefix first', labels(suggestFor('  <http:', data)), ['http:request', 'http:listener']);
 eq('element: from', suggestFor('  <http:re', data).from, 3);
 eq('attribute: the element\'s own first', labels(suggestFor('<http:request me', data))[0], 'method');
-eq('attribute: nothing typed, its own first', labels(suggestFor('<http:request ', data)).slice(0, 3), ['method', 'path', 'config-ref']);
+eq('attribute: nothing typed, its own first', labels(suggestFor('<http:request ', data, { force: true })).slice(0, 3), ['method', 'path', 'config-ref']);
 eq('attribute: caret inside quotes', suggestFor('<http:request me', data).items[0].insert, 'method="|"');
 eq('attribute: not one already there', labels(suggestFor('<http:request method="GET" config-ref="x" pa', data)), ['path']);
 eq('config-ref values', labels(suggestFor('<http:request config-ref="Cus', data)), ['Customers_API']);
@@ -37,6 +37,13 @@ const file = '<mule xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:vm="h
 const names = elementNames(file, catalog, ['custom:thing']);
 eq('catalog names for declared namespaces', ['vm:publish', 'vm:listener', 'vm:config', 'q:request', 'q:listener-config', 'logger', 'custom:thing'].map((n) => names.includes(n)), Array(7).fill(true));
 eq('not for namespaces not declared', names.some((n) => n.startsWith('salesforce:')), false);
+
+// review fixes
+eq('after a bare space: no list unless asked', suggestFor('<http:request ', data), null);
+eq('inside CDATA: none', suggestFor('<ee:set-payload><![CDATA[%dw 2.0\n---\nif (payload.count < l', data), null);
+eq('inside a comment: none', suggestFor('<!-- <log', data), null);
+eq('> inside a value: still in the tag', labels(suggestFor('<set-variable value="#[a > 1]" var', data) || []).includes('variableName'), true);
+eq('property before an existing brace: no second one', suggestFor('${db.u', data, { after: '}' })?.items[0]?.insert.endsWith('}'), false);
 
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exitCode = fails ? 1 : 0;

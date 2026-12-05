@@ -21,6 +21,21 @@ const GROUPS = {
   'mule-xml-module': 'org.mule.modules', 'mule-compression-module': 'org.mule.modules',
   'mule-oauth-module': 'org.mule.modules', 'mule-java-module': 'org.mule.module',
   'mule-secure-configuration-property-module': 'com.mulesoft.modules',
+  'mule-cryptography-module': 'com.mulesoft.modules', 'mule-tracing-module': 'com.mulesoft.modules',
+  'mule-oauth2-provider-module': 'com.mulesoft.modules', 'mule-custom-metrics-extension': 'com.mulesoft.modules',
+  'mule-soapkit-module': 'org.mule.modules',
+};
+
+/** Test-only modules: not dropped on a flow (MUnit tests are written in src/test). */
+export const TEST_ONLY = /^munit/;
+
+// Operations whose configuration the name does not tell (null: it takes none)
+const CONFIG_OF = {
+  'http:request': 'request-config', 'http:polling-source': 'request-config', 'http:listener': 'listener-config',
+  'http:load-static-resource': null, 'http:basic-security-filter': null,
+  'sockets:send': 'request-config', 'sockets:send-and-receive': 'request-config', 'sockets:listener': 'listener-config',
+  'kafka:publish': 'producer-config', 'kafka:bulk-publish': 'producer-config',
+  'email:send': 'smtp',
 };
 
 /** {groupId, artifactId, version, guessed} of a catalog entry, for the pom. */
@@ -41,9 +56,16 @@ const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').repl
 export function configFor(entry, op) {
   const configs = entry.configs || [];
   if (!configs.length) return null;
-  const stem = op.split('-')[0];
-  return configs.find((c) => c.startsWith(stem)) || configs.find((c) => c === 'config') || configs[0];
+  const known = CONFIG_OF[`${entry.prefix}:${op}`];
+  if (known !== undefined) return known && configs.includes(known) ? known : null;
+  const parts = op.split('-');
+  // list-imap → imap, jce-encrypt → jce; else listener → listener-config
+  return configs.find((c) => parts.includes(c.replace(/-?config$/, '')))
+    || configs.find((c) => c.startsWith(parts[0])) || configs.find((c) => c === 'config') || configs[0];
 }
+
+/** The element of a configuration kind: the catalog names some without "-config" (email's smtp is <email:smtp-config>). */
+export const configElement = (kind) => (/config$/.test(kind) ? kind : `${kind}-config`);
 
 /** The schema location of a namespace: …/mule/http → …/mule/http/current/mule-http.xsd. */
 export function schemaOf(ns) {
@@ -51,8 +73,20 @@ export function schemaOf(ns) {
   return `${ns.replace(/\/+$/, '')}/current/${last.startsWith('mule-') ? last : `mule-${last}`}.xsd`;
 }
 
+/** Where a direct child named `local` starts in an element's markup, or -1 (comments skipped). */
+function ownChild(piece, local) {
+  const text = piece.replace(/<!--[\s\S]*?-->/g, (c) => ' '.repeat(c.length)).replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, (c) => ' '.repeat(c.length));
+  let depth = 0;
+  for (const m of text.matchAll(/<(\/?)([\w:.-]+)[^>]*?(\/?)>/g)) {
+    if (m[1]) { depth--; continue; }
+    if (depth === 1 && m[2].split(':').pop() === local) return m.index;
+    if (!m[3]) depth++;
+  }
+  return -1;
+}
+
 const indentAt = (text, at) => /^[ \t]*/.exec(text.slice(text.lastIndexOf('\n', at - 1) + 1))[0];
-const unitOf = (text) => (/\n(\t+)</.test(text) ? '\t' : (/\n( {2,})</.exec(text)?.[1].length >= 4 && !/\n {2}</.test(text) ? '    ' : '  '));
+export const unitOf = (text) => (/\n(\t+)</.test(text) ? '\t' : (/\n( {2,})</.exec(text)?.[1].length >= 4 && !/\n {2}</.test(text) ? '    ' : '  '));
 
 /** The <mule> start tag: {start, end, text} | null. */
 function rootTag(text) {
@@ -65,7 +99,9 @@ export function withNamespace(text, prefix, ns) {
   const root = rootTag(text);
   if (!root) return { error: 'The file has no <mule> element.' };
   let tag = root.text;
-  const declared = new RegExp(`\\sxmlns:${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=`).test(tag);
+  const bound = new RegExp(`\\sxmlns:${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*(["'])([^"']*)\\1`).exec(tag);
+  if (bound && bound[2] !== ns) return { error: `The file already uses the prefix ${prefix} for ${bound[2]}.` };
+  const declared = !!bound;
   const docNs = /\sxmlns:doc\s*=/.test(tag);
   if (declared && docNs) return { text };
   const ind = /\n([ \t]+)xmlns/.exec(tag)?.[1] || ' ';
@@ -103,7 +139,7 @@ export function elementOf(entry, op, configRef) {
  */
 export function dropConnector(text, src, where, entry, op, configs = []) {
   const kind = configFor(entry, op);
-  const key = kind && `${entry.prefix}:${kind}`;
+  const key = kind && `${entry.prefix}:${configElement(kind)}`;
   const existing = key && configs.find((c) => c.key === key);
   const taken = new Set(configs.map((c) => c.name));
   let configRef = existing?.name || null;
@@ -156,26 +192,30 @@ export function dropConnector(text, src, where, entry, op, configs = []) {
         out = out.slice(0, start) + opened + out.slice(end);
       } else {
         // before its error handling, else before its end tag
-        const eh = /<error-handler\b/.exec(piece.replace(/<!--[\s\S]*?-->/g, (c) => ' '.repeat(c.length)));
+        const eh = ownChild(piece, 'error-handler');   // the flow's own, not a <try>'s inside it
         const close = piece.lastIndexOf(`</${node.qname}`);
-        insert(start + (eh ? eh.index : close), element, ind + unit);
+        insert(start + (eh >= 0 ? eh : close), element, ind + unit);
       }
     }
   }
   if (addConfig) {
     // after the last global element before the first flow, else right after <mule ...>
     const r = rootTag(out);
-    const flow = /<(?:flow|sub-flow)\b/.exec(out.slice(r.end));
+    const flow = /<(?:flow|sub-flow)\b/.exec(out.slice(r.end).replace(/<!--[\s\S]*?-->/g, (c) => ' '.repeat(c.length)));
     const at = flow ? r.end + flow.index : r.end;
     if (flow) insert(at, addConfig, indentAt(out, at));
     else out = `${out.slice(0, r.end)}\n${unit}${addConfig}${out.slice(r.end)}`;
   }
-  return { text: out, config: addConfig ? configRef : null, configRef };
+  return { text: out, config: addConfig ? configRef : null, configRef, key };
 }
 
 /** The pom with the dependency, when it does not have it. -> {text, added} */
 export function withDependency(pom, dep) {
-  if (new RegExp(`<artifactId>\\s*${dep.artifactId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*</artifactId>`).test(pom)) return { text: pom, added: false };
+  pom = pom.replace(/<dependencies\s*\/>/, '<dependencies></dependencies>');
+  // the project's own dependencies, not those in <dependencyManagement>, a plugin's, or commented out
+  const masked = pom.replace(/<!--[\s\S]*?-->/g, (c) => ' '.repeat(c.length))
+    .replace(/<(dependencyManagement|build|profiles)\b[\s\S]*?<\/\1>/g, (c) => ' '.repeat(c.length));
+  if (new RegExp(`<artifactId>\\s*${dep.artifactId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*</artifactId>`).test(masked)) return { text: pom, added: false };
   const block = (ind, unit) => [
     `${ind}<dependency>`,
     `${ind}${unit}<groupId>${dep.groupId}</groupId>`,
@@ -185,9 +225,6 @@ export function withDependency(pom, dep) {
     `${ind}</dependency>`,
   ].join('\n');
   const unit = unitOf(pom);
-  // the project's own dependencies, not those in <dependencyManagement> or a plugin's
-  const masked = pom.replace(/<!--[\s\S]*?-->/g, (c) => ' '.repeat(c.length))
-    .replace(/<(dependencyManagement|build|profiles)\b[\s\S]*?<\/\1>/g, (c) => ' '.repeat(c.length));
   // before the closing tag: on the lines above it when it has its line to itself, else right before it
   const before = (at, lines) => {
     const lineStart = pom.lastIndexOf('\n', at - 1) + 1;

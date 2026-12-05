@@ -35,7 +35,7 @@ import { renderPlaygroundView, addPlayground } from '../src/core/playground.js';
 import { devServerAdapter, serverEngine } from '../src/adapters/dev-server.js';
 import { remoteAdapter } from '../src/adapters/remote.js';
 import { parsePom } from '../src/adapters/git-host.js';
-import { checks, isLibrary } from '../src/core/lint.js';
+import { checks, isLibrary, plainPropertyFileTest } from '../src/core/lint.js';
 import { trace } from '../src/core/trace.js';
 import { renderChecksView, markChecks, attention, renderTraceView, usedBySection, renderImpactView } from '../src/core/insights.js';
 import { impact } from '../src/core/impact.js';
@@ -47,6 +47,12 @@ import { runTour, offerTour } from '../src/core/tour.js';
 import { xmlEditor, elementNames } from '../src/core/xml-editor.js';
 import { parseXml } from '../src/core/xml.js';
 import { dropConnector, withDependency, dependencyOf } from '../src/core/connectors.js';
+import { SETUPS, configMarkup, fillConfig, withProperties, keyPrefix } from '../src/core/connector-setup.js';
+import { parseYaml, parseProperties } from '../src/core/properties.js';
+import { deployProblems, newProblems } from '../src/core/readiness.js';
+import { reviewRequest, parseReview, postBody } from '../src/core/pr-review.js';
+import { parseChore, describeChore, choreBranch, choreEdits } from '../src/core/chores.js';
+import { suitePath, testName, testMarkup, newSuite, addToSuite, testNamesIn, withMunit } from '../src/core/munit-gen.js';
 
 // before anything takes fetch: secure:: keys and values never leave this computer (secure.js)
 guardSecrets();
@@ -95,7 +101,7 @@ function readHash() {
     // merge preview: vs is the other side's tip, into its branch; with: the branch name of base in a comparison
     vs: p.get('vs'), into: p.get('into'), with: p.get('with'), grid: p.get('grid'), search: p.get('search'),
     lib: p.get('lib'), libv: p.get('libv'), src: p.get('src'), play: p.get('play') || p.get('playground'),
-    checks: p.get('checks'), trace: p.get('trace'), impact: p.get('impact'), text: p.get('text'), app: p.get('app'),
+    checks: p.get('checks'), trace: p.get('trace'), impact: p.get('impact'), text: p.get('text'), app: p.get('app'), review: p.get('review'),
     // a branch shown on its own, read-only (not compared with anything)
     at: p.get('at'),
     // merging: from is the source's tip when rev is MERGED; merge shows its files and conflicts
@@ -243,6 +249,8 @@ async function drawRoute() {
     if (seq !== routeSeq) return;
   }
   $('impact-toggle').classList.toggle('active', !!s.impact);
+  $('review-toggle').hidden = !isPrView(s);
+  $('review-toggle').classList.toggle('active', !!s.review);
   $('text-toggle').classList.toggle('active', !!s.text);
   // every view's button shows whether it is the one open, whichever view returns below
   $('grid-toggle').classList.toggle('active', !!s.grid);
@@ -255,6 +263,7 @@ async function drawRoute() {
   const canvasView = !s.changes && !(s.merge && mergeOf(s)) && !s.grid && !s.search && !s.app && !s.checks && !s.play && !(s.trace && project.flows.has(s.trace));
   paintConnectors(canvasView && (!rev || rev === CHANGES) && !at);
   if (s.impact && rev) return renderImpactRoute();
+  if (s.review && isPrView(s)) return renderReviewRoute(s);
   if (s.text && rev) return renderTextRoute(s);
   if (s.changes) return renderChangesRoute(s, seq);
   if (s.merge && mergeOf(s)) return renderMergeRoute(s, seq);
@@ -276,7 +285,7 @@ async function drawRoute() {
   if (fileChanged || (diff && otherFile)) renderXml(file, s);
   if (fileChanged && !diff) paintCanvas(file);
   if (fileChanged && !diff) markChecks($('main'), projectChecks());
-  if (fileChanged && diff) { markUntested(diff); markSides(diff); }
+  if (fileChanged && diff) { markUntested(diff); markSides(diff); markReview(s); }
   const behavior = fileChanged ? 'instant' : 'smooth';
   const lines = fileChanged && parseLines(s.L);
   if (lines) pointAt(...lines, true);
@@ -838,36 +847,71 @@ function renderXml(file, s) {
 
 // ------------------------------------------------------------------ editing the XML
 
-let editing = null;   // {file, branch, editor, store, base}
+let editing = null;   // {file, branch, editor, store, base, crlf, kept, off}
 let keepTimer = 0;
+let startingEdit = false;
 
 /** The file can be edited here: a code host with branches, the working copy or the branch with its changes. */
 const canEdit = () => !!(live && adapter?.branches && (project === live || readHash().rev === CHANGES));
 
+// a textarea has \n lines only: a file written with \r\n gets them back when kept, or every line would be a change
+const lf = (t) => t.replace(/\r\n/g, '\n');
+
 async function startEdit(file, anchor) {
-  log.branches ??= await adapter.branches();
-  const view = viewBranch();
-  const store = workBranch(view) ? changesFor(workBranch(view)) : await chooseWorkBranch(anchor, view);
-  if (!store) return;
-  const base = await branchText(store.branch, file);
-  const kept = store.textOf(file);
-  const text = kept !== undefined ? kept : base;
-  if (text == null) return anchor.after(h('span.xml-edit-error', ` ${file} is not on ${store.branch}.`));
-  const editor = xmlEditor({
-    text,
-    state: `Changes go to ${store.branch}`,
-    data: () => editData(file, editor.value()),
-    onInput: (t) => keepLater(t),
-    ai: ask ? { on: () => prefs.get('xml.ai') === '1', toggle: (on) => prefs.set('xml.ai', on ? '1' : ''), suggest: aiSuggest } : null,
-    onDone: () => endEdit(true),
-  });
-  editing = { file, branch: store.branch, editor, store, base };
-  prefs.set('xml', '1');
-  const pane = $('xml');
-  pane.hidden = false;
-  pane.querySelector('.xml-view')?.remove();
-  pane.append(editor.el);
-  editor.focus();
+  if (startingEdit || editing) return;   // a second click while the first is still opening
+  startingEdit = true;
+  try {
+    anchor.parentElement?.querySelectorAll('.xml-edit-error').forEach((x) => x.remove());
+    const store = await editStore(anchor);
+    if (!store) return;
+    const base = await branchText(store.branch, file);
+    if ((rendered.file || readHash().file) !== file) return;   // moved on to another file meanwhile
+    const kept = store.textOf(file);
+    const text = kept !== undefined ? kept : base;
+    if (text == null) return anchor.after(h('span.xml-edit-error', ` ${file} is not on ${store.branch}.`));
+    let leaving = false;
+    const editor = xmlEditor({
+      text: lf(text),
+      state: `Changes go to ${store.branch}`,
+      data: () => editData(file, editor.value()),
+      onInput: (t) => { leaving = false; keepLater(t); },
+      ai: ask ? { on: () => prefs.get('xml.ai') === '1', toggle: (on) => prefs.set('xml.ai', on ? '1' : ''), suggest: aiSuggest } : null,
+      onDone: () => {
+        // XML that does not parse is not kept: said, and a second Done leaves without it
+        const bad = parseError(editor.value());
+        if (bad && !leaving) { leaving = true; editor.setError(`Not kept: ${bad}. Fix it, or press Done again to leave without it.`); return; }
+        endEdit(true);
+      },
+    });
+    const ed = { file, branch: store.branch, editor, store, base, crlf: /\r\n/.test(base ?? text), kept: lf(text) };
+    // another feature changed the file meanwhile (a connector dropped, an Ask edit, Discard): the editor shows it
+    ed.off = store.onChange(() => {
+      if (editing !== ed) return;
+      const now = lf(store.textOf(file) ?? base ?? '');
+      if (now !== ed.kept) { clearTimeout(keepTimer); ed.kept = now; editor.setText(now); }
+    });
+    editing = ed;
+    prefs.set('xml', '1');
+    const pane = $('xml');
+    pane.hidden = false;
+    pane.querySelector('.xml-view')?.remove();
+    pane.append(editor.el);
+    editor.focus();
+  } finally {
+    startingEdit = false;
+  }
+}
+
+function parseError(text) {
+  try { parseXml(text); return ''; } catch (e) { return e.message; }
+}
+
+/** Keeps the editor's text as the branch's change when it parses. -> whether it did. */
+function keepText(ed, text) {
+  if (parseError(text)) return false;
+  ed.kept = text;
+  ed.store.set(ed.file, ed.base, ed.crlf ? text.replace(/\n/g, '\r\n') : text);
+  return true;
 }
 
 /** The text, when it parses, kept as the branch's change; then the canvas shows the branch with it. */
@@ -876,9 +920,10 @@ function keepLater(text) {
   const ed = editing;
   keepTimer = setTimeout(() => {
     if (editing !== ed) return;
-    try { parseXml(text); } catch (e) { ed.editor.setError(`Not kept: ${e.message}`); return; }
+    const bad = parseError(text);
+    if (bad) { ed.editor.setError(`Not kept: ${bad}`); return; }
     ed.editor.setError(null);
-    ed.store.set(ed.file, ed.base, text);
+    keepText(ed, text);
     const s = readHash();
     const ref = ed.branch === log.branches?.current ? null : ed.branch;
     if (s.rev === CHANGES && (s.ref || null) === ref) route();
@@ -886,14 +931,17 @@ function keepLater(text) {
   }, 500);
 }
 
+/** redraw: Done (the canvas drawn again); else leaving for another file or branch: what was typed is still kept. */
 function endEdit(redraw) {
   clearTimeout(keepTimer);
-  if (editing && redraw) {
-    // what was typed last, if it parses
-    const text = editing.editor.value();
-    try { parseXml(text); editing.store.set(editing.file, editing.base, text); } catch { /* not kept: said already */ }
+  const ed = editing;
+  if (ed) {
+    const text = ed.editor.value();
+    if (text !== ed.kept) keepText(ed, text);   // the last half second of typing, when it parses
+    ed.off?.();
+    ed.editor.destroy?.();
+    ed.editor.el.remove();
   }
-  editing?.editor.el.remove();
   editing = null;
   if (redraw) { rendered.rev = null; route(); }
 }
@@ -932,16 +980,25 @@ function editData(file, text) {
 // every few requests, so the conversation stays small), the quickest model
 let suggestChat = { id: '', uses: 0 };
 async function aiSuggest(before, after, signal) {
-  if (!suggestChat.id || suggestChat.uses >= 8) suggestChat = { id: `xmlsuggest${Math.random().toString(36).slice(2, 10)}`, uses: 0 };
+  if (!suggestChat.id || suggestChat.uses >= 8) {
+    if (suggestChat.id) ask.endChat?.(suggestChat.id);   // the old one's process would hold a place of Ask's own chats
+    suggestChat = { id: `xmlsuggest${Math.random().toString(36).slice(2, 10)}`, uses: 0 };
+  }
   suggestChat.uses++;
   const text = `You complete Mule 4 XML as the developer types, like an editor's inline suggestion. Below is the file, with ⟨CURSOR⟩ where the caret is. Reply with ONLY the text to insert at the cursor: no explanation, no code fence, no text that is already before or after the cursor. Complete the current line, or add the next element or few lines that clearly follow. Match the file's indentation. If nothing fits, reply with nothing.\n\n${before.slice(-6000)}⟨CURSOR⟩${after.slice(0, 2000)}`;
   const r = await ask.run({ chat: suggestChat.id, text, fast: true, signal });
-  if (r.error || signal.aborted) return '';
-  let s = r.text.replace(/^```[a-z]*\n?|\n?```\s*$/g, '');
+  // stopped (more typing) or failed: the helper ends that chat, so the next request starts a new one
+  if (r.error || signal.aborted) { suggestChat.id = ''; return ''; }
+  let s = r.text.replace(/^\s*```[a-z]*\n?|\n?```\s*$/g, '');
   if (!s.trim() || s.length > 1200) return '';
-  // what the model repeated of the line before the caret
   const line = before.slice(before.lastIndexOf('\n') + 1);
-  if (line.trim() && s.startsWith(line)) s = s.slice(line.length);
+  if (!line.trim()) return s.replace(/^[ \t]+/, '').replace(/\s+$/, '');   // the line is indented already
+  // what the model repeated of the line: the longest end of the line the reply starts with, indentation aside
+  const typed = line.trimStart();
+  const reply = s.trimStart();
+  for (let n = Math.min(typed.length, reply.length); n >= 3; n--) {
+    if (reply.startsWith(typed.slice(-n))) { s = reply.slice(n); break; }
+  }
   return s.replace(/\s+$/, '');
 }
 
@@ -1131,7 +1188,7 @@ function setupXmlPane() {
 function renderPanel(s) {
   const panel = $('panel');
   const ctx = { project, icons, env, diff, engine, compareEngine: diff ? engine : null, onNavigate: navigate, onSelect: select, openDwl, close: closePanel, askKey, toggleWide, openPlayground,
-    onAsk: () => ask.about(), onDelete: diff || !live || !adapter?.branches ? null : deleteElement,
+    onAsk: () => ask.about(), onDelete: diff || !live || !adapter?.branches ? null : deleteElement, onTest: diff || !live || !adapter?.branches ? null : writeTest,
     onTrace: diff ? null : (name) => writeHash({ file: readHash().file, trace: name }, true), usedBy: diff ? null : usedByOwn(), onImage: exportFlow };
   if (diff?.conflicts && s.vs) {
     const current = log.branches?.current;
@@ -1418,6 +1475,123 @@ function renderImpactRoute() {
   $('main').scrollTop = 0;
 }
 
+// ------------------------------------------------------------------ pull request review
+
+/** The page's pull request is what is drawn: its source branch into its target (opened from the pull request's page). */
+const isPrView = (s = readHash()) => !!(adapter?.prComment && adapter.pullRequest && s.rev && s.vs && s.ref === adapter.pullRequest.source && s.into === adapter.pullRequest.target);
+const reviewKey = (s) => `mfv.review.${projectKey()}|${s.ref}|${s.into}|${s.rev}`;
+let reviewRun = null;   // {key, ctrl}: the review being written
+
+function reviewOf(s) {
+  try { return JSON.parse(sessionStorage.getItem(reviewKey(s)) || 'null'); } catch { return null; }
+}
+const keepReview = (s, r) => sessionStorage.setItem(reviewKey(s), JSON.stringify(r));
+
+/** The canvas elements the review comments on, marked (their comments as the tooltip). */
+function markReview(s) {
+  const r = isPrView(s) ? reviewOf(s) : null;
+  document.querySelectorAll('#main .review-mark').forEach((el) => { el.classList.remove('review-mark'); delete el.dataset.review; });
+  for (const c of r?.comments || []) {
+    const el = c.id && !c.dismissed && $('main').querySelector(`[data-id="${CSS.escape(c.id)}"]`);
+    if (!el) continue;
+    el.classList.add('review-mark');
+    el.dataset.review = el.dataset.review === 'issue' ? 'issue' : c.severity;
+    el.title = [el.title, `${c.severity}: ${c.comment}`].filter(Boolean).join('\n');
+  }
+}
+
+/** The review: written by Claude Code or Codex on request; each comment edited, posted or dismissed one by one. */
+function renderReviewRoute(s) {
+  leaveCanvas();
+  $('xml').hidden = true;
+  $('panel').hidden = true;
+  renderDiffTree(null, null);
+  const key = reviewKey(s);
+  const view = h('div.merge-view.review-view');
+  const d = diff;
+  const start = async () => {
+    const ctrl = new AbortController();
+    reviewRun = { key, ctrl };
+    paint();
+    const req = reviewRequest(d, { title: `${s.ref} into ${s.into}` });
+    const chat = `review${Math.random().toString(36).slice(2, 10)}`;
+    const r = await ask.run({ chat, text: req.text, files: req.files, signal: ctrl.signal });
+    ask.endChat?.(chat);
+    if (reviewRun?.key === key) reviewRun = null;
+    if (!ctrl.signal.aborted) {
+      const parsed = r.error ? { comments: [], error: r.error } : parseReview(r.text, req.elements, d);
+      keepReview(s, { ...parsed, by: r.provider || ask.who() });
+    }
+    paint();
+  };
+  const open = (c) => {
+    if (c.id && d.byId.has(c.id)) return writeHash({ file: c.file, flow: d.byId.get(c.id).flow?.name || null, sel: c.id }, true);
+    if (d.props?.some?.((p) => p.file === c.file) || /\.(ya?ml|properties)$/.test(c.file)) return writeHash({ file: s.file, props: c.file }, true);
+    writeHash({ file: s.file, text: '1' }, true);
+  };
+  const commentView = (r, c) => {
+    const text = h('textarea.review-text', { rows: Math.min(6, Math.max(2, Math.ceil(c.comment.length / 90))), spellcheck: 'true', 'aria-label': 'Comment' }, c.comment);
+    text.value = c.comment;
+    text.disabled = !!c.posted;
+    text.oninput = () => { c.comment = text.value; keepReview(s, r); };
+    const actions = h('div.review-actions');
+    const status = h('span.review-status');
+    const tokenBox = h('div.review-token');
+    const post = async () => {
+      if (!c.comment.trim()) return;
+      button.disabled = true;
+      button.textContent = 'Posting…';
+      status.textContent = '';
+      try {
+        const res = await adapter.prComment({ path: c.file, line: c.line, body: postBody(c) });
+        c.posted = res.inline ? 'inline' : 'general';
+        keepReview(s, r);
+        paint();
+      } catch (e) {
+        button.disabled = false;
+        button.textContent = 'Post';
+        if (e.code !== 'token') { status.textContent = e.message; return; }
+        const input = h('input.mono', { type: 'password', placeholder: 'Token', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Token' });
+        tokenBox.replaceChildren(h('div', e.message, e.need ? ` Post with ${e.need}. ` : ' ', h('span.muted', `Kept for this browser session only, sent only to ${e.site.replace(/^\w+:/, '').replace(/^https?:\/\//, '')}.`), ' ',
+          e.tokenUrl ? h('a', { href: e.tokenUrl, target: '_blank', rel: 'noopener' }, 'Create one') : null),
+        h('form.push-token-row', { onsubmit: async (ev) => { ev.preventDefault(); if (!input.value.trim()) return; await setWriteToken(e.site, input.value.trim()); tokenBox.replaceChildren(); post(); } },
+          input, h('button.run-button', { type: 'submit' }, 'Post with it')));
+        input.focus();
+      }
+    };
+    const button = h('button.run-button', { onclick: post }, 'Post');
+    if (c.posted) actions.append(h('span.muted', c.posted === 'inline' ? '✓ Posted' : '✓ Posted on the pull request (the line is not in its diff)'));
+    else actions.append(button, h('button', { onclick: () => { c.dismissed = true; keepReview(s, r); paint(); } }, 'Dismiss'), status);
+    const where = `${c.file.split('/').pop()}${c.line ? `:${c.line}` : ''}`;
+    const fileOnly = c.label === c.file.split('/').pop();
+    return h(`li.review-item.sev-${c.severity}`,
+      h('div.review-where', h('span.review-sev', c.severity), h('a', { onclick: () => open(c) }, fileOnly ? where : c.label), fileOnly ? null : h('span.muted.mono', where)),
+      text, actions, tokenBox);
+  };
+  function paint() {
+    if (!view.isConnected) return;
+    const r = reviewOf(s);
+    const who = ask?.who?.() || '';
+    const running = reviewRun?.key === key;
+    const shown = (r?.comments || []).filter((c) => !c.dismissed);
+    view.replaceChildren(...[
+      h('div.merge-head',
+        h('strong', `${s.ref} into ${s.into}`),
+        h('span.muted', running ? `${who} is reviewing…` : r && !r.error ? `${plural(shown.length, 'comment')}${r.by ? ` · ${r.by}` : ''}` : ''),
+        h('span.spacer'),
+        running ? h('button', { onclick: () => reviewRun?.ctrl.abort() }, 'Stop')
+          : h('button.run-button', { onclick: start }, r ? 'Review again' : `Review with ${who || 'Claude Code or Codex'}`)),
+      r?.error ? h('p.notice', r.error) : null,
+      r && !r.error && !shown.length && !running ? h('p.muted', 'No comments.') : null,
+      shown.length ? h('ul.review-list', shown.map((c) => commentView(r, c))) : null].filter(Boolean));
+  }
+  $('main').replaceChildren(view);
+  $('main').scrollTop = 0;
+  paint();
+  // which assistant answers, once the helper has said
+  if (!ask?.who?.()) ask?.ready?.().then(paint, () => {});
+}
+
 // ------------------------------------------------------------------ shared library flows
 
 /** A flow from a shared library: drawn, with the library versions that changed it; libv compares with another. */
@@ -1524,6 +1698,9 @@ function renderOverviewRoute(s) {
     libraryTexts: [...new Set([...(libs?.values() || [])].map((x) => x.project))].flatMap((p) => [...p.texts.values()]),
     libraryMap: adapter.libraryMap || null,
     services: adapter.ownerApps ? servicesFor : null,
+    servicesSize: adapter.ownerRepos ? async () => (await adapter.ownerRepos()).length : null,
+    servicesAllowed: () => sessionStorage.getItem(`mfv.services.${projectKey()}`) === '1',
+    allowServices: () => sessionStorage.setItem(`mfv.services.${projectKey()}`, '1'),
     renderDiagram: (text) => h('div.md', renderDiagram(text, () => h('div.md-code', h('pre.code', h('code', text))), (t) => navigator.clipboard?.writeText(t))),
     askScenario: ask ? ({ files, question }) => ask.withFiles(files, question) : null,
     repoName: adapter.repo || adapter.name,
@@ -1567,6 +1744,7 @@ function servicesFor(onProgress) {
     const here = surfaces.find((s) => s.name.toLowerCase() === self) || add(adapter.repo || adapter.name, shown, { url: '' });
     return {
       map: buildServiceMap(surfaces),
+      incomplete: apps.incomplete || '',
       here,
       reaches: (app, flow) => flowsReached(projects.get(app), flow),
       // the files the flows are in, named with their app so the model tells the apps apart
@@ -1579,7 +1757,7 @@ function servicesFor(onProgress) {
     };
   })();
   servicesCache = { key, p };
-  p.catch(() => { if (servicesCache?.p === p) servicesCache = null; });
+  p.then((r) => { if (r.incomplete && servicesCache?.p === p) servicesCache = null; }, () => { if (servicesCache?.p === p) servicesCache = null; });
   return p;
 }
 
@@ -1944,8 +2122,10 @@ async function renderMergeRoute(s, seq) {
     else if (/\.dwl$/.test(path)) writeHash({ ...at, dwl: resourcePath(path) || path }, true);
     else writeHash({ ...at, src: path }, true);
   };
-  main.replaceChildren(renderMergeView({
+  m.view = renderMergeView({
     files, names: mergeNames(s), resolutions: m.resolutions,
+    onStale: () => m.view?.isConnected && m.view.repaint(),
+    wanted: () => mergeOf(readHash()) === m,
     onChange: () => { m.save(); paintMergeButtons(s, m); },
     onOpen: open,
     onResult: () => openCommit(MERGED),
@@ -1954,7 +2134,8 @@ async function renderMergeRoute(s, seq) {
     pushBar: adapter.push ? () => mergePushBar(s, m, files, task) : null,
     // a branch task asks for every conflict's fix once, on opening
     autoSuggest: !!(task && ask && !m.autoSuggested && (m.autoSuggested = true)),
-  }));
+  });
+  main.replaceChildren(m.view);
 }
 
 /**
@@ -1989,7 +2170,10 @@ function mergePushBar(s, m, files, task) {
     },
     prUrl: (b, target, title) => adapter.prUrl(b, target, title),
     setToken: setWriteToken,
-    onPushed: (r, target) => afterPush('', r, target, key),
+    onPushed: (r, target) => {
+      if (task) sessionStorage.removeItem(taskKey(names.target, names.source));   // done: a later merge of the two is not this task
+      afterPush('', r, target, key);
+    },
   });
 }
 
@@ -2004,8 +2188,16 @@ function taskOf({ source, target }) {
 const knownBranches = () => [...new Set([...Object.keys(log.branches?.tips || {}), ...(log.branches?.branches || [])])];
 
 /** Ask's card for a branch task: what it will do, the new branch's name (editable), and Start. Nothing is pushed here. */
+let branchesLoading = null;   // one listing for every task card drawn before the branches are known
+const loadBranches = () => (log.branches ? Promise.resolve(log.branches)
+  : (branchesLoading ??= adapter.branches().then((b) => (log.branches ??= b), (e) => { branchesLoading = null; throw e; })));
+/** A branch as the viewer has it: named (parsed before the branches were known) or only as the remote's. */
+const exactBranch = (b) => (log.branches?.tips?.[b] || !log.branches?.tips?.[`origin/${b}`] ? b : `origin/${b}`);
+
+/** Ask's card for a branch task: what it will do, the new branch's name (editable), and Start. Nothing is pushed here. */
 function branchTaskView(task, asQuestion) {
-  const name = h('input.mono.ask-task-name', { value: taskBranchName(task), spellcheck: 'false', 'aria-label': 'New branch' });
+  if (task.chore) return choreView(task, asQuestion);
+  const name = h('input.mono.ask-task-name', { value: task.started?.name || taskBranchName(task), spellcheck: 'false', 'aria-label': 'New branch' });
   const steps = h('div.ask-task-steps');
   const why = h('div.ask-task-why');
   const start = h('button.run-button', 'Start');
@@ -2016,40 +2208,169 @@ function branchTaskView(task, asQuestion) {
     return pushBlock(n) || (tipOf(n) || newBranches().includes(n) ? `${n} exists: name a new branch.` : '');
   };
   const paint = () => {
+    if (task.started) {
+      steps.textContent = task.started.text;
+      why.textContent = '';
+      start.textContent = 'Started';
+      start.disabled = name.disabled = true;   // the push bar has the name now: it is changed there
+      return;
+    }
     steps.textContent = describeTask(task, name.value.trim() || '…');
     why.textContent = problem();
     start.disabled = !!why.textContent;
   };
   name.oninput = paint;
   start.onclick = async () => {
-    log.branches ??= await adapter.branches();
-    paint();
-    if (start.disabled) return;
-    const n = name.value.trim();
     start.disabled = true;
-    if (task.merge) {
-      sessionStorage.setItem(taskKey(task.from, task.merge), JSON.stringify({ name: n }));
-      if (!await mergeInto(task.from, task.merge, { list: true })) { why.textContent = `Could not find where ${task.from} and ${task.merge} split.`; start.disabled = false; return; }
-      why.textContent = '';
-      steps.textContent = `Merging ${task.merge} into ${task.from}: use or change each suggested fix, then push to ${n}.`;
-    } else {
-      // a new branch with nothing on it yet: what is changed on the canvas now is kept for it
-      const store = changesFor(n);
-      if (!store.meta?.isNew) store.setMeta({ isNew: true, from: task.from, fromSha: tipOf(task.from) });
-      if (isStable(task.from)) sessionStorage.setItem(`mfv.work.${projectKey()}|${task.from}`, n);
-      paintChangesButton();
-      const s = readHash();
-      writeHash({ file: s.file, flow: s.flow, rev: CHANGES, ref: n }, true);
-      steps.textContent = `${n} started from ${task.from.replace(/^origin\//, '')}: changes you make now are kept for it, to push from Changes.`;
+    try {
+      await loadBranches();
+      paint();
+      if (start.disabled) return;
+      start.disabled = true;
+      const n = name.value.trim();
+      const from = exactBranch(task.from);
+      const merge = task.merge && exactBranch(task.merge);
+      let text;
+      if (merge) {
+        sessionStorage.setItem(taskKey(from, merge), JSON.stringify({ name: n }));
+        if (!await mergeInto(from, merge, { list: true })) {
+          sessionStorage.removeItem(taskKey(from, merge));
+          why.textContent = `Could not find where ${from} and ${merge} split.`;
+          start.disabled = false;
+          return;
+        }
+        text = `Merging ${merge} into ${from}: use or change each suggested fix, then push to ${n}.`;
+      } else {
+        // a new branch with nothing on it yet: what is changed on the canvas now is kept for it
+        const store = changesFor(n);
+        if (!store.meta?.isNew) store.setMeta({ isNew: true, from, fromSha: tipOf(from) });
+        if (isStable(from)) sessionStorage.setItem(`mfv.work.${projectKey()}|${from.replace(/^origin\//, '')}`, n);
+        paintChangesButton();
+        const s = readHash();
+        writeHash({ file: s.file, flow: s.flow, rev: CHANGES, ref: n }, true);
+        text = `${n} started from ${from.replace(/^origin\//, '')}: changes you make now are kept for it, to push from Changes.`;
+      }
+      task.started = { name: n, text };   // kept with the chat: drawn again as started
+      paint();
+    } catch (e) {
+      why.textContent = `Could not start: ${e.message}`;
+      start.disabled = false;
     }
-    start.textContent = 'Started';
-    name.disabled = true;   // the push bar has the name now: it is changed there
   };
-  if (!log.branches && adapter?.branches) adapter.branches().then((b) => { log.branches ??= b; paint(); }, () => {});
+  if (!log.branches && adapter?.branches && !task.started) loadBranches().then(paint, () => {});
   paint();
   return h('div.ask-task',
     h('div.ask-task-head', h('strong', 'Branch task'), h('span.spacer'), h('button.link', { onclick: asQuestion, title: 'Send it to the assistant as a question instead' }, 'Ask instead')),
-    steps, h('label.ask-task-row', h('span.muted', 'New branch'), name), why, h('div.ask-task-actions', start));
+    steps,
+    task.taken ? h('div.muted', `${task.taken} exists already, so the new branch has another name.`) : null,
+    h('label.ask-task-row', h('span.muted', 'New branch'), name), why, h('div.ask-task-actions', start));
+}
+
+// ------------------------------------------------------------------ chores across the owner's apps (chores.js)
+
+/**
+ * A chore: the same edit in this app or in each of the owner's apps, read from each default branch, shown per
+ * repository as a diff; each pushed to a new branch of its own repository on its own Push (never a stable branch).
+ */
+function choreView(task, asQuestion) {
+  const name = h('input.mono.ask-task-name', { value: task.branch || choreBranch(task), spellcheck: 'false', 'aria-label': 'New branch' });
+  const why = h('div.ask-task-why');
+  const list = h('ul.chore-list');
+  const note = h('div.muted');
+  const prepare = h('button.run-button', task.all ? 'Prepare in every app' : 'Prepare');
+  task.pushed ||= {};   // repository -> {branch, url}: kept with the chat
+  const check = () => { why.textContent = pushBlock(name.value.trim()) || ''; prepare.disabled = !!why.textContent; };
+  name.oninput = check;
+  const row = (repo, a, prepared) => {
+    const li = h('li.chore-repo');
+    const status = h('span.ask-task-why');
+    const tokenBox = h('div.review-token');
+    const paint = () => {
+      const done = task.pushed[repo];
+      const patch = Object.entries(prepared.files).map(([p, t]) => unifiedDiff(p, prepared.before[p] ?? null, t)).join('');
+      const diffEl = h('pre.chore-diff', { hidden: true }, patch.split('\n').map((l) => h(/^\+(?!\+\+)/.test(l) ? 'span.add' : /^-(?!--)/.test(l) ? 'span.del' : 'span', `${l}\n`)));
+      const show = h('button.link', { onclick: () => { diffEl.hidden = !diffEl.hidden; show.textContent = diffEl.hidden ? 'Diff' : 'Hide'; } }, 'Diff');
+      const push = h('button.run-button', { title: `Push to ${name.value.trim() || '…'}, a new branch of ${repo}`, onclick: () => go(push) }, 'Push');
+      li.replaceChildren(
+        h('div.chore-row', h('strong', repo), h('span.muted.chore-summary', { title: prepared.summary }, prepared.summary), show,
+          done ? [h('span.muted', { title: `Pushed to ${done.branch}` }, '✓ Pushed'), done.url ? h('a', { href: done.url, target: '_blank', rel: 'noopener', title: `A pull request from ${done.branch}` }, 'Pull request') : null] : push),
+        status, tokenBox, diffEl);
+    };
+    const go = async (button) => {
+      const branch = name.value.trim();
+      const block = pushBlock(branch);
+      if (block) { status.textContent = block; return; }
+      button.disabled = true;
+      button.textContent = 'Pushing…';
+      status.textContent = '';
+      const message = task.chore === 'bump' ? `Bump ${task.artifactId} to ${task.version}` : 'Log the correlation ID first in every flow with a source';
+      const r = prepared.tips[branch]
+        ? { ok: false, message: `${branch} exists in ${repo}: name another branch.` }
+        : await a.push({ branch, from: prepared.from, fromName: prepared.base, files: prepared.files, message });
+      if (r.ok) {
+        task.pushed[repo] = { branch, url: a.prUrl ? await a.prUrl(branch, prepared.base, message).catch(() => null) : null };
+        task.branch = branch;
+        return paint();
+      }
+      button.disabled = false;
+      button.textContent = 'Push';
+      if (r.error !== 'token') { status.textContent = r.message; return; }
+      const input = h('input.mono', { type: 'password', placeholder: 'Token', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Token' });
+      tokenBox.replaceChildren(h('div', r.message, r.need ? ` Push with ${r.need}. ` : ' ', h('span.muted', `Kept for this browser session only, sent only to ${r.site.replace(/^\w+:/, '').replace(/^https?:\/\//, '')}.`), ' ',
+        r.tokenUrl ? h('a', { href: r.tokenUrl, target: '_blank', rel: 'noopener' }, 'Create one') : null),
+      h('form.push-token-row', { onsubmit: async (ev) => { ev.preventDefault(); if (!input.value.trim()) return; await setWriteToken(r.site, input.value.trim()); tokenBox.replaceChildren(); go(button); } },
+        input, h('button.run-button', { type: 'submit' }, 'Push with it')));
+      input.focus();
+    };
+    paint();
+    return li;
+  };
+  prepare.onclick = async () => {
+    prepare.disabled = name.disabled = true;
+    list.replaceChildren();
+    note.textContent = 'Reading the apps…';
+    try {
+      const repos = task.all && adapter.ownerRepos && adapter.ownerAdapter ? await adapter.ownerRepos() : [adapter.repo || adapter.name];
+      const skipped = [];
+      let notMule = 0;
+      let i = 0;
+      let failed = 0;
+      const one = async (repo) => {
+        try {
+          const a = task.all && repo !== adapter.repo ? await adapter.ownerAdapter(repo) : adapter;
+          const b = await a.branches();
+          const base = b.default || b.current;
+          const from = b.tips?.[base];
+          if (!from) { skipped.push(`${repo} (no default branch)`); return; }
+          const p = await loadProject(await a.at(from), catalog);
+          const e = choreEdits(task, p);
+          if (e.skip) { skipped.push(`${repo} ${e.skip}`); return; }
+          const before = Object.fromEntries(Object.keys(e.files).map((f) => [f, p.texts.get(f) ?? null]));
+          list.append(row(repo, a, { ...e, before, from, base, tips: b.tips || {} }));
+        } catch (err) {
+          if (err.code === 'no-mule' || err.code === 'empty') notMule++;
+          else { failed++; skipped.push(`${repo} not read: ${err.message}`); }
+        }
+      };
+      // a few at a time: each app is a few requests to the code host
+      await Promise.all(Array.from({ length: Math.min(4, repos.length) }, async () => { while (i < repos.length) await one(repos[i++]); }));
+      const ready = list.children.length;
+      note.replaceChildren(...[
+        h('span', ready ? `${plural(ready, 'app')} to change, each pushed on its own` : 'Nothing to change.'),
+        notMule ? h('span', ` · ${plural(notMule, 'repository', 'repositories')} without a Mule app`) : null,
+        skipped.length ? h('details.chore-skipped', h('summary', `${skipped.length} left as they are${failed ? ` (${failed} not read)` : ''}`), h('ul', skipped.sort().map((x) => h('li', x)))) : null].filter(Boolean));
+    } catch (e) {
+      note.textContent = `Could not read the apps: ${e.message}`;
+    }
+    prepare.disabled = name.disabled = false;
+    prepare.textContent = 'Prepare again';
+  };
+  check();
+  return h('div.ask-task',
+    h('div.ask-task-head', h('strong', task.all ? 'Chore in every app' : 'Chore'), h('span.spacer'), h('button.link', { onclick: asQuestion, title: 'Send it to the assistant as a question instead' }, 'Ask instead')),
+    h('div', describeChore(task)),
+    h('label.ask-task-row', h('span.muted', 'New branch'), name), why,
+    h('div.ask-task-actions', prepare), note, list);
 }
 
 // ------------------------------------------------------------------ changes kept in this browser (edits.js)
@@ -2066,6 +2387,25 @@ const viewBranch = () => readHash().at || log.branches?.current || '';
  * Where changes made while looking at `view` go: that branch, unless it is a stable one (main, qa, ...), which
  * nothing is pushed to: then the feature branch picked for it in this session, or null before one is.
  */
+/**
+ * Where an edit made on screen is kept: the branch the canvas shows with its changes (a new branch from a branch task,
+ * say), else the view's work branch, asked for on a stable branch. -> its store, or null.
+ */
+async function editStore(anchor) {
+  log.branches ??= await adapter.branches();
+  const b = shownChangesBranch();
+  if (b) return changesFor(b);
+  const view = viewBranch();
+  return workBranch(view) ? changesFor(workBranch(view)) : chooseWorkBranch(anchor, view);
+}
+
+/** The branch drawn with its kept changes (rev=CHANGES), when changes may go to it (not a stable one). */
+function shownChangesBranch(s = readHash()) {
+  if (s.rev !== CHANGES) return null;
+  const b = s.ref || log.branches?.current || '';
+  return b && !isStable(b) ? b : null;
+}
+
 function workBranch(view = viewBranch()) {
   if (!isStable(view)) return view;
   return sessionStorage.getItem(`mfv.work.${projectKey()}|${view}`) || null;
@@ -2152,9 +2492,7 @@ async function keepScript(anchor, source, script) {
 async function deleteElement(item, anchor) {
   const config = project.configFor(item.file);
   if (!config) return;
-  log.branches ??= await adapter.branches();
-  const view = viewBranch();
-  const store = workBranch(view) ? changesFor(workBranch(view)) : await chooseWorkBranch(anchor, view);
+  const store = await editStore(anchor);
   if (!store) return;
   const kept = store.textOf(item.file);
   const before = kept !== undefined ? kept : await branchText(store.branch, item.file);
@@ -2163,6 +2501,30 @@ async function deleteElement(item, anchor) {
   store.set(item.file, before, r.text);
   const s = readHash();
   writeHash({ file: s.file, flow: s.flow, rev: CHANGES, ref: store.branch === log.branches?.current ? null : store.branch }, true);
+}
+
+/**
+ * A starting MUnit test for a flow, into its file's suite (a new one when there is none), MUnit added to the pom when
+ * missing: kept changes of the branch that takes them. Said under the panel's head, with the way to see them.
+ */
+async function writeTest(flow, anchor) {
+  const head = anchor.closest('.details')?.querySelector('.details-head');
+  const say = (...text) => { head?.parentElement.querySelector('.test-notice')?.remove(); head?.after(h('p.notice.test-notice', ...text)); };
+  const store = await editStore(anchor);
+  if (!store) return;
+  const read = async (path) => { const kept = store.textOf(path); return kept !== undefined ? kept : branchText(store.branch, path); };
+  const path = suitePath(flow.file);
+  const suite = await read(path);
+  const name = testName(flow.name, new Set([...project.tests.map((t) => t.name), ...testNamesIn(suite)]));
+  const t = testMarkup(project, flow, name);
+  const r = suite == null ? { text: newSuite(flow.file, t.markup) } : addToSuite(suite, t.markup);
+  if (r.error) return say(`${path}: ${r.error}`);
+  store.set(path, suite, r.text);
+  const pom = await read('pom.xml');
+  const p = pom != null ? withMunit(pom) : null;
+  if (p?.added.length) store.set('pom.xml', pom, p.text);
+  const see = h('a', { onclick: () => writeHash({ file: readHash().file, changes: '1' }, true) }, 'See it in Changes');
+  say(`${name}: ${t.mocks ? `${t.mocks} call${t.mocks > 1 ? 's' : ''} mocked` : 'no calls to mock'}, in ${path.split('/').pop()}${p?.added.length ? ', MUnit added to the pom' : ''}${pom == null ? ` (no pom.xml on ${store.branch}: MUnit is not in it)` : ''}. `, see);
 }
 
 /** The branch whose kept changes the address is about: the one drawn with them, else where changes go now. */
@@ -2217,10 +2579,53 @@ async function renderChangesRoute(s, seq) {
         h('button', { title: 'A patch of every change, for git apply', onclick: (e) => { navigator.clipboard?.writeText(store.patch()); e.target.textContent = 'Copied'; } }, 'Copy as patch'),
         h('button', { onclick: () => { if (confirm(`Discard every change kept for ${branch}?`)) { store.clear(); draw(); } } }, 'Discard all'),
         h('button', { onclick: () => writeHash({ file: s.file, rev: CHANGES, ref: branch === log.branches?.current ? null : branch }, true) }, 'See on the canvas')),
+      adapter.push ? readinessView(branch, store) : null,
       pushBar(branch, store, null, draw)].filter(Boolean),
     }));
   };
   draw();
+}
+
+const readinessCache = new Map();   // `${branch}|${version}` -> promise of {added, fixed}
+
+/** What the changes kept for a branch break that the branch did not have, worked out once per version of them. */
+function readinessOf(branch, store) {
+  const key = `${projectKey()}|${branch}|${store.version}`;
+  if (!readinessCache.has(key)) {
+    readinessCache.set(key, (async () => {
+      const tip = startOf(branch);
+      const source = tip ? await adapter.at(tip) : adapter;
+      const texts = new Map(store.list().map((f) => [f.path, f.after]));
+      const [before, after] = await Promise.all([tip ? projectAt(tip) : live, loadProject(overlayAdapter(source, texts), catalog)]);
+      const libraryProjects = [...new Set([...(libFlows?.values() || [])].map((x) => x.project))];
+      const opts = { libraryFlows: new Set(libFlows?.keys() || []), libraryTexts: libraryProjects.flatMap((p) => [...p.texts.values()]) };
+      return newProblems(deployProblems(before, catalog, opts), deployProblems(after, catalog, opts));
+    })());
+    readinessCache.get(key).catch(() => readinessCache.delete(key));
+  }
+  return readinessCache.get(key);
+}
+
+/** Above the push: the problems these changes bring, each a link to where it is; nothing to read when there are none. */
+function readinessView(branch, store) {
+  const el = h('div.readiness', h('span.muted', 'Checking the changes…'));
+  const ref = branch === log.branches?.current ? null : branch;
+  readinessOf(branch, store).then(({ added, fixed }) => {
+    if (!added.length) {
+      el.replaceChildren(h('span.muted', `✓ No new problems${fixed ? ` · ${plural(fixed, 'problem')} fixed` : ''}`));
+      return;
+    }
+    const where = (p) => {
+      const text = `${p.file ? p.file.split('/').pop() : ''}${p.line ? `:${p.line}` : ''}`;
+      if (p.id && p.file?.startsWith(MULE_DIR)) return h('a.mono', { onclick: () => writeHash({ file: p.file, flow: p.flow, sel: p.id, rev: CHANGES, ref }, true) }, text);
+      return text ? h('span.muted.mono', text) : null;
+    };
+    el.classList.add('bad');
+    el.replaceChildren(
+      h('strong', `${plural(added.length, 'new problem')} with these changes`),
+      h('ul', added.map((p) => h(`li.${p.severity}`, h('span', p.message, ' ', where(p))))));
+  }).catch((e) => el.replaceChildren(h('span.muted', `Not checked: ${e.message}`)));
+  return el;
 }
 
 /** The branches a pull request can go into: every branch on the remote, the stable ones first. */
@@ -2373,8 +2778,8 @@ function paintConnectors(on) {
   if (connOn && connWanted && connPanel) connPanel.refresh(connectorsUsed());
 }
 
-// not a place for a step: inside an error handler's list, a router's routes
-const NOT_AFTER = /:(on-error-propagate|on-error-continue|when|otherwise|route|error-handler)$/;
+// not a place for a step: inside an error handler's list, a router's routes, a batch job's steps and phases
+const NOT_AFTER = /:(on-error-propagate|on-error-continue|when|otherwise|route|error-handler|step|aggregator|on-complete|history|process-records)$/;
 
 /** Where a drag is over: {el, file, item, into} for an operation, {el, file, newFlow} for a source; null: not here. */
 function dropTarget(e) {
@@ -2433,9 +2838,7 @@ function connNotice(text) {
 async function addConnector(entry, op, kind, t) {
   connNotice('');
   const config = project.configFor(t.file);
-  log.branches ??= await adapter.branches();
-  const view = viewBranch();
-  const store = workBranch(view) ? changesFor(workBranch(view)) : await chooseWorkBranch($('connectors-toggle'), view);
+  const store = await editStore($('connectors-toggle'));
   if (!store) return;
   const kept = store.textOf(t.file);
   const before = kept !== undefined ? kept : await branchText(store.branch, t.file);
@@ -2461,6 +2864,87 @@ async function addConnector(entry, op, kind, t) {
   const s = readHash();
   writeHash({ file: t.file, flow: s.flow, rev: CHANGES, ref: store.branch === log.branches?.current ? null : store.branch }, true);
   if (note) setTimeout(() => connNotice(note), 0);
+  document.querySelector('.conn-setup')?.remove();
+  if (r.config && SETUPS[r.key]) setupCard(store, t.file, r.key, r.config, entry);
+  else if (r.config && !note) setTimeout(() => connNotice(`${r.config} has no connection yet: fill it in the XML.`), 0);
+}
+
+/**
+ * The connection of a configuration a drop added, asked for in a card: values to the project's property files as
+ * ${key} (to change per environment), secrets as ${secure::key} with nothing written for them.
+ */
+function setupCard(store, file, key, name, entry) {
+  const setup = SETUPS[key];
+  const choice = h('select', { 'aria-label': 'Connection' }, setup.connections.map((c, i) => h('option', { value: i }, c.label)));
+  choice.hidden = setup.connections.length < 2;
+  const fields = h('div.conn-setup-fields');
+  const inputs = new Map();
+  const paint = () => {
+    const c = setup.connections[choice.value];
+    inputs.clear();
+    fields.replaceChildren(...[...(setup.attrs || []), ...c.fields].filter((f) => !f.secret).map((f) => {
+      const input = f.choices
+        ? h('select', f.choices.map((v) => h('option', { value: v }, v)))
+        : h('input', { type: 'text', placeholder: f.default || '', spellcheck: 'false', autocomplete: 'off' });
+      if (f.choices) input.value = f.default;
+      inputs.set(f.name, input);
+      return h('label', h('span', f.label), input);
+    }));
+    secret.textContent = c.fields.some((f) => f.secret) ? `${c.fields.filter((f) => f.secret).map((f) => f.label).join(', ')}: a secure property, not written here.` : '';
+  };
+  choice.onchange = paint;
+  const secret = h('p.muted.conn-setup-secret');
+  const error = h('p.conn-setup-error');
+  const close = () => card.remove();
+  const save = async () => {
+    const c = setup.connections[choice.value];
+    const values = {};
+    for (const [n, input] of inputs) if (input.value.trim()) values[n] = input.value.trim();
+    const missing = [...(setup.attrs || []), ...c.fields].find((f) => f.required && !f.secret && !values[f.name] && !f.default);
+    if (missing) { error.textContent = `${missing.label} is needed.`; inputs.get(missing.name)?.focus(); return; }
+    saveButton.disabled = true;
+    try { await saveSetup(store, file, key, name, entry, c, values); close(); } catch (e) { error.textContent = e.message; saveButton.disabled = false; }
+  };
+  const saveButton = h('button.run-button', { onclick: save }, 'Save');
+  const card = h('form.conn-setup', { role: 'dialog', 'aria-label': `Connection of ${name}`, onsubmit: (e) => { e.preventDefault(); save(); } },
+    h('strong', `Connect ${name}`), choice, fields, secret, error,
+    h('div.conn-setup-actions', saveButton, h('button', { type: 'button', onclick: close }, 'Later')));
+  card.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  paint();
+  document.body.append(card);
+  card.querySelector('input')?.focus();
+}
+
+async function saveSetup(store, file, key, name, entry, connection, values) {
+  const read = async (path) => { const kept = store.textOf(path); return kept !== undefined ? kept : branchText(store.branch, path); };
+  const plain = plainPropertyFileTest(project);
+  const files = [];
+  for (const pf of project.propertyFiles.filter((pf) => plain(pf.path))) {
+    const text = await read(pf.path);
+    if (text == null) continue;
+    const yaml = /\.ya?ml$/.test(pf.path);
+    files.push({ path: pf.path, text, yaml, values: yaml ? parseYaml(text) : parseProperties(text) });
+  }
+  const prefix = keyPrefix(entry.prefix, name, (p) => files.some((f) => Object.keys(f.values).some((k) => k.startsWith(`${p}.`))));
+  const docName = /doc:name="([^"]*)"/.exec(new RegExp(`<${key}\\s+name="${name}"[^>]*>`).exec(store.textOf(file) || '')?.[0] || '')?.[1] || name;
+  const m = configMarkup(key, name, docName.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&amp;/g, '&'), connection, values, { props: files.length > 0, prefix });
+  const before = await read(file);
+  const after = before != null && fillConfig(before, key, name, m.markup);
+  if (!after) throw new Error(`${name} is no longer as it was added: fill its connection in the XML.`);
+  store.set(file, before, after);
+  for (const f of files) {
+    const r = withProperties(f.text, f.yaml ? 'yaml' : 'properties', m.properties, (k) => k in f.values);
+    if (r.added.length) store.set(f.path, f.text, r.text);
+  }
+  const notes = [];
+  if (m.secure.length) {
+    notes.push(secureConfigs(project).length ? `Add ${m.secure.join(', ')} to the secure properties file, encrypted.`
+      : `Add ${m.secure.join(', ')} as secure properties: the project has no secure properties configuration yet.`);
+  }
+  if (!files.length) notes.push('No property files: the values went into the XML.');
+  rendered.rev = null;
+  await route();
+  if (notes.length) connNotice(notes.join(' '));
 }
 
 function setupTheme() {
@@ -2593,6 +3077,10 @@ function setupControls() {
   $('impact-toggle').onclick = () => {
     const s = readHash();
     writeHash(s.impact ? { file: s.file, flow: s.flow } : { file: s.file, impact: '1' }, true);
+  };
+  $('review-toggle').onclick = () => {
+    const s = readHash();
+    writeHash(s.review ? { file: s.file, flow: s.flow } : { file: s.file, review: '1' }, true);
   };
   $('older').onclick = () => { stopReplay(); step(1); };
   $('newer').onclick = () => { stopReplay(); step(-1); };
@@ -2818,7 +3306,7 @@ function askContext() {
     label = `This configuration: ${hit.name || hit.key}`;
     note = `(The developer has selected the global element ${hit.key} "${hit.name || ''}", at ${where(hit.node, hit.file)}. "This" means that.)`;
     add(hit.file);
-  } else if (s.app || s.checks || s.play || s.grid || s.search || s.impact || s.text) {
+  } else if (s.app || s.checks || s.play || s.grid || s.search || s.impact || s.text || s.review) {
     label = 'This app';
     for (const path of p.texts.keys()) if (path.startsWith(MULE_DIR)) add(path);
     add('pom.xml');
@@ -2887,14 +3375,18 @@ function setupAsk() {
     project: () => ({ key: `${adapter?.remote ? 'host' : 'clone'}:${adapter?.name || ''}`, name: adapter?.name || '', branch: readHash().at || log.branches?.current || '' }),
     resolveRef,
     openRef,
-    changes: () => { const b = workBranch(); return b ? changesFor(b) : null; },
+    changes: () => { const b = shownChangesBranch() || workBranch(); return b ? changesFor(b) : null; },
     chooseBranch: (anchor) => chooseWorkBranch(anchor),
     baseText: (store, path) => branchText(store.branch, path),
     viewText: (path) => branchText(viewBranch(), path),
     viewBranch,
     branchTask: {
-      parse: (text) => (adapter?.branches ? parseBranchTask(text, knownBranches()) : null),
-      hint: (text) => (adapter?.branches ? branchTaskHint(text, knownBranches()) : null),
+      parse: (text) => (adapter?.push ? parseChore(text, catalog) : null) || (adapter?.branches ? parseBranchTask(text, knownBranches()) : null),
+      hint: (text) => {
+        const chore = adapter?.push && text.length < 300 ? parseChore(text.trim(), catalog) : null;
+        if (chore) return { task: chore, label: chore.all ? 'Runs as a chore in every app' : 'Runs as a chore in this app' };
+        return adapter?.branches ? branchTaskHint(text, knownBranches()) : null;
+      },
       view: branchTaskView,
     },
     // the owner's other repositories, to tag in a question (@name): null where there is no owner to list (a clone)

@@ -1,5 +1,6 @@
 // node tools/test_service_map.mjs: the owner's apps as one system (src/core/service-map.js), on three small apps.
 import { readFile } from 'node:fs/promises';
+import { uniqueRepoNames } from '../src/adapters/git-host.js';
 import { loadProject } from '../src/core/project.js';
 import { surfaceOf, buildServiceMap, scenarioFrom, flowsReached, mermaidOf, pathPattern, pathMatch } from '../src/core/service-map.js';
 
@@ -71,6 +72,22 @@ eq('scenario: GET /orders/{id} calls nothing', [none.edges.length, none.outside.
 const mm = mermaidOf(sc);
 eq('mermaid', mm.split('\n')[0], 'flowchart LR');
 eq('mermaid edges', mm.split('\n').filter((l) => l.includes('->')).length, 3);
+
+// review fixes
+eq('expression path: computed end kept', pathPattern("#['/prices/' ++ vars.sku]"), '/prices/{}');
+eq('expression path: computed start kept', pathPattern("#[vars.base ++ '/quote']"), '/{}/quote');
+{
+  const m = mermaidOf({ edges: Array.from({ length: 600 }, () => ({ from: { name: 'a-app' }, to: { name: 'b-app' }, call: { method: 'GET' }, route: { method: 'GET', path: '/x' }, sure: true })), outside: [] });
+  eq('600 same calls: one arrow', m.split('\n').filter((l) => l.includes('-->')).length, 1);
+  eq('counted', m.includes('×600'), true);
+  const c = mermaidOf({ edges: [], outside: [{ from: { name: 'ext-orders' }, host: 'orders', calls: [{ method: 'GET', path: '/' }] }] });
+  eq('app ext-orders and host orders: two boxes', c.split('\n').filter((l) => /^\s+n\d+[\[(]/.test(l)).length, 2);
+}
+
+{
+  const l = uniqueRepoNames([{ name: 'orders-api', id: 'A/orders-api', self: true }, { name: 'orders-api', id: 'B/orders-api' }, { name: 'x', id: 'A/x' }]);
+  eq('same name in two projects: the other named by its id', l.map((r) => r.name), ['orders-api', 'B/orders-api', 'x']);
+}
 
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exitCode = fails ? 1 : 0;

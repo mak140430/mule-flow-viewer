@@ -7,12 +7,13 @@
   window.__mfvEdge = true;
 
   // a repository's page, not the host's own (Azure DevOps: _git; elsewhere owner/name, not settings, explore, ...)
-  const NOT_REPO = /^(settings|explore|dashboard|users|groups|orgs|organizations|marketplace|notifications|search|login|logout|signup|account|admin|help|-|_|new|topics|trending|collections|sponsors|features|pricing|about|codespaces|copilot|projects|issues|pulls|stars|watching)$/i;
+  // the host's own top-level pages (the first part of the path only: a repository may be named "about" or "issues")
+  const NOT_REPO = /^(settings|explore|dashboard|users|groups|orgs|organizations|marketplace|notifications|search|login|logout|signup|account|admin|help|-|_|new|topics|trending|collections|sponsors|features|pricing|about|codespaces|copilot|projects|issues|pulls|stars|watching|apps|enterprises|enterprise|readme|customer-stories|events|site|security|contact|team|solutions|resources|partners|education|mobile|product|blog|why-github|premium-support|github-copilot)$/i;
   const isRepoPage = (href) => {
     const u = new URL(href);
     if (/(^|\.)dev\.azure\.com$|\.visualstudio\.com$/.test(u.hostname)) return u.pathname.includes('/_git/');
     const parts = u.pathname.split('/').filter(Boolean);
-    return parts.length >= 2 && !NOT_REPO.test(parts[0]) && !NOT_REPO.test(parts[1]);
+    return parts.length >= 2 && !NOT_REPO.test(parts[0]);
   };
   const repoOf = (href) => {
     const u = new URL(href);
@@ -60,7 +61,7 @@
   let width = 0.62;       // of the window; 1 = the whole page
   let restore = 0.62;     // what double-click goes back to
 
-  const px = () => Math.max(360, Math.min(window.innerWidth, Math.round(width * window.innerWidth)));
+  const px = () => Math.min(window.innerWidth, Math.max(360, Math.round(width * window.innerWidth)));   // a narrow window: all of it
   function place() {
     const w = px();
     panel.style.width = `${w}px`;
@@ -130,12 +131,17 @@
   // shown on repository pages only; the host's own navigation does not reload the page, so the address is watched
   let on = true;
   let href = '';
+  let watch = 0;
   function show() {
     const repoPage = on && isRepoPage(location.href);
     if (repoPage && !host.isConnected) document.documentElement.append(host);
     if (!repoPage && host.isConnected) { close(); host.remove(); }
+    // the page went to another repository while open: the viewer follows it
+    else if (repoPage && shell.classList.contains('open') && loaded && repoOf(location.href) !== loaded) open();
+    // the address is watched only while the edge is on
+    if (on && !watch) watch = setInterval(() => { if (location.href !== href) { href = location.href; show(); } }, 1000);
+    if (!on && watch) { clearInterval(watch); watch = 0; }
   }
-  setInterval(() => { if (location.href !== href) { href = location.href; show(); } }, 1000);
   chrome.storage.onChanged.addListener((c, area) => { if (area === 'sync' && c.edge) { on = c.edge.newValue !== false; show(); } });
   Promise.all([chrome.storage.sync.get({ edge: true }), chrome.storage.local.get({ edgeWidth: 0.62 })]).then(([s, l]) => {
     on = s.edge !== false;

@@ -108,7 +108,7 @@ export function reacher(project, entries = entryPoints(project)) {
 // ------------------------------------------------------------------ what it calls
 
 // configurations that are not something the app calls out to
-const NOT_OUTBOUND = /^(core:|ee:|doc:|http:listener-config$|apikit:|secure-properties:|api-gateway:|tls:|spring:|os:|vm:config$|validation:|java:|scripting:|munit|crypto:|compression:|tracing:|json-logger:|batch:)/;
+export const NOT_OUTBOUND = /^(core:|ee:|doc:|http:listener-config$|apikit:|secure-properties:|api-gateway:|tls:|spring:|os:|vm:config$|validation:|java:|scripting:|munit|crypto:|compression:|tracing:|json-logger:|batch:)/;
 const CONNECTION_ATTRS = ['protocol', 'host', 'port', 'basePath', 'url', 'address', 'wsdlLocation', 'service', 'port', 'database', 'baseUri', 'endpoint', 'brokerUrl', 'serverUrl', 'workingDir', 'region', 'bucket', 'instance', 'clientId'];
 const SECRET = /pass|secret|token|key|credential|pwd/i;
 

@@ -97,5 +97,33 @@ const oneLine = withDependency('<project><artifactId>x</artifactId></project>', 
 ok('pom: on one line, inside <project>', /^<project><artifactId>x<\/artifactId>\n\s*<dependencies>[\s\S]*<\/dependencies>\n<\/project>$/.test(oneLine), oneLine);
 ok('pom: on one line, parses', parseXml(oneLine).root.children.map((c) => c.local).join() === 'artifactId,dependencies');
 
+// review fixes
+eq('config: email send → smtp, list-imap → imap', [configFor(catalog.email, 'send'), configFor(catalog.email, 'list-imap')], ['smtp', 'imap']);
+eq('config: kafka publish → producer', configFor(catalog.kafka, 'publish'), 'producer-config');
+eq('config: http configless ops', [configFor(catalog.http, 'load-static-resource'), configFor(catalog.http, 'basic-security-filter')], [null, null]);
+{
+  const f = `<?xml version="1.0"?>\n<mule xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation">\n  <flow name="f">\n    <logger message="a"/>\n  </flow>\n</mule>\n`;
+  const flow = parseXml(f).root.children.find((c) => c.local === 'flow');
+  const r = dropConnector(f, f, { into: flow }, catalog.email, 'send', []);
+  ok('email config element is smtp-config', /<email:smtp-config name="Email_Smtp_Config"/.test(r.text), r.text);
+  const t = `<?xml version="1.0"?>\n<mule xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation">\n  <!--\n  <flow name="old"/>\n  -->\n  <flow name="f">\n    <try>\n      <logger message="a"/>\n      <error-handler><on-error-continue/></error-handler>\n    </try>\n    <logger message="b"/>\n  </flow>\n</mule>\n`;
+  const tf = parseXml(t).root.children.find((c) => c.local === 'flow');
+  const r2 = dropConnector(t, t, { into: tf }, catalog.db, 'select', []);
+  ok('into a flow with a try: after the try, not inside it', /<logger message="b"\/>\n    <db:select/.test(r2.text), r2.text);
+  ok('config not inside a comment', !/<!--[^>]*<db:config/.test(r2.text) && /-->\n[\s\S]*<db:config[\s\S]*<flow name="f">/.test(r2.text), r2.text);
+  const bad = f.replace('<mule ', '<mule xmlns:db="http://example.com/other" ');
+  ok('prefix bound elsewhere: refused', dropConnector(bad, bad, { into: parseXml(bad).root.children.find((c) => c.local === 'flow') }, catalog.db, 'select', []).error);
+}
+{
+  const dep = dependencyOf(catalog.db);
+  const commented = `<project>\n  <dependencies>\n    <!-- <dependency><artifactId>${dep.artifactId}</artifactId></dependency> -->\n  </dependencies>\n</project>`;
+  eq('commented-out dependency is not one', withDependency(commented, dep).added, true);
+  const managed = `<project>\n  <dependencyManagement><dependencies><dependency><artifactId>${dep.artifactId}</artifactId></dependency></dependencies></dependencyManagement>\n  <dependencies>\n  </dependencies>\n</project>`;
+  eq('managed only: still added', withDependency(managed, dep).added, true);
+  const empty = withDependency(`<project>\n  <dependencies/>\n</project>`, dep);
+  ok('self-closing <dependencies/>: one block', empty.added && (empty.text.match(/<dependencies>/g) || []).length === 1, empty.text);
+  eq('crypto group', dependencyOf(catalog.crypto).groupId, 'com.mulesoft.modules');
+}
+
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exitCode = fails ? 1 : 0;

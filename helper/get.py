@@ -50,6 +50,8 @@ def main():
         fail("Python 3.8 or newer is needed.")
     if "@" in ZIP_URL:
         fail("this copy of the installer was not built for a release.")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        fail("run it as yourself, not with sudo: the helper is installed for your user only.")
     print(f"Downloading the helper {VERSION}…", flush=True)
     data = download(ZIP_URL)
     if hashlib.sha256(data).hexdigest() != SHA256:
@@ -63,7 +65,10 @@ def main():
                 parts = info.filename.split("/")[1:]   # the zip's own top folder
                 if not parts or not parts[-1] or any(p in ("", ".", "..") for p in parts) or info.filename.startswith("/"):
                     continue
-                dest = os.path.join(new, *parts)
+                dest = os.path.realpath(os.path.join(new, *parts))
+                # a name with \\ or a drive (Windows) may still point outside: skipped
+                if os.path.commonpath([os.path.realpath(new), dest]) != os.path.realpath(new):
+                    continue
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with z.open(info) as src, open(dest, "wb") as out:
                     shutil.copyfileobj(src, out)
@@ -73,7 +78,10 @@ def main():
         if os.path.isdir(TARGET):
             old = tempfile.mkdtemp(prefix="helper-old-", dir=STATE)
             os.rmdir(old)
-            os.rename(TARGET, old)
+            try:
+                os.rename(TARGET, old)
+            except OSError as e:
+                fail(f"could not move the helper you have aside ({e}): it is unchanged. Close what uses it and run the command again.")
         try:
             os.rename(new, TARGET)
         except OSError as e:

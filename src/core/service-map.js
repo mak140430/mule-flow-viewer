@@ -28,8 +28,14 @@ export function pathPattern(path) {
   const expr = /^#\[([\s\S]*)\]$/.exec(p);
   if (expr) {
     // an expression: its string literals, joined by what is computed between them
-    const literals = [...expr[1].matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)].map((m) => (m[1] ?? m[2]).replace(/\$\([^)]*\)/g, '\0'));
-    p = literals.length ? literals.join('\0') : '\0';
+    const code = expr[1].trim();
+    const found = [...code.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g)];
+    const literals = found.map((m) => (m[1] ?? m[2]).replace(/\$\([^)]*\)/g, '\0'));
+    // computed parts before the first literal or after the last are some value too: '/prices/' ++ vars.sku
+    const last = found.at(-1);
+    p = literals.length
+      ? `${found[0].index > 0 ? '\0' : ''}${literals.join('\0')}${last.index + last[0].length < code.length ? '\0' : ''}`
+      : '\0';
   }
   p = p.replace(/#\[[^\]]*\]/g, '\0').replace(/\$\{[^}]+\}/g, '\0').replace(/\{[^}]*\}|\([^)]*\)|:[A-Za-z_]\w*/g, '\0').split('?')[0];
   return joinPath(...p.split('/')).replace(/\0+/g, '{}').toLowerCase();
@@ -94,7 +100,9 @@ export function surfaceOf(name, project, env) {
       const method = (a.method || 'GET').includes('#[') ? 'ANY' : (a.method || 'GET').toUpperCase();
       // what names the app called: its host, else the property its host comes from (orders.api.host)
       const hint = [callHost, ...[...rawHost.matchAll(/\$\{([^}]+)\}/g)].map((m) => m[1]), c.config.name].join(' ');
-      calls.push({ method, path: /^#\[/.test(path) ? path : full, pattern: pathPattern(/^#\[/.test(path) ? path : full), host: /\$\{/.test(callHost) ? '' : callHost, hint,
+      // an expression's pattern still sits under the config's basePath
+      const pattern = /^#\[/.test(path) ? joinPath(pathPattern(base || '/'), pathPattern(path)) : pathPattern(full);
+      calls.push({ method, path: /^#\[/.test(path) ? path : full, pattern, host: /\$\{/.test(callHost) ? '' : callHost, hint,
         config: c.config.name, flow: u.flow.name, label: u.label, ...at(u.flow, u.processor) });
     }
   }
@@ -126,7 +134,8 @@ export function buildServiceMap(surfaces) {
           if (call.method !== 'ANY' && route.method !== 'ANY' && !route.method.split(', ').includes(call.method)) continue;
           const m = pathMatch(call.pattern, route.pattern);
           if (!m) continue;
-          const score = named * 10 + m;
+          // the longest name a host has wins: orders-api-v2.host is orders-api-v2's, not orders-api's
+          const score = named * 10 + m + (named ? squash(other.name).length / 1000 : 0);
           if (!best || score > best.score) best = { score, named, exact: m === 2, to: other, route, ties: 0 };
           else if (score === best.score && other !== best.to) best.ties++;
         }
@@ -192,25 +201,32 @@ export function describeMap({ edges, outside }) {
   return `# How these apps call each other (matched from their files)\n\n${lines.join('\n') || 'No HTTP call between them was matched.'}\n`;
 }
 
-const id = (s) => `n${squash(s) || 'x'}`;
 const label = (s) => String(s).replace(/"/g, "'");
 
 /** A Mermaid flowchart of edges (and outside systems): apps as boxes, outside systems as rounded ones. */
 export function mermaidOf({ edges, outside }) {
   const lines = ['flowchart LR'];
-  const nodes = new Map();
-  const node = (key, text, shape) => { if (!nodes.has(key)) { nodes.set(key, true); lines.push(`  ${key}${shape[0]}"${label(text)}"${shape[1]}`); } };
+  // ids by a counter, per kind: an app named "ext-orders" and the host "orders" stay two boxes
+  const ids = new Map();
+  const node = (key, text, shape) => {
+    if (!ids.has(key)) { ids.set(key, `n${ids.size}`); lines.push(`  ${ids.get(key)}${shape[0]}"${label(text)}"${shape[1]}`); }
+    return ids.get(key);
+  };
+  // one arrow per app, route and kind: a route called from many flows is one line (×n), and Mermaid has an edge limit
+  const arrows = new Map();
   for (const e of edges) {
-    node(id(e.from.name), e.from.name, ['[', ']']);
-    node(id(e.to.name), e.to.name, ['[', ']']);
-    lines.push(`  ${id(e.from.name)} -->|"${label(`${e.call.method === 'ANY' ? e.route.method : e.call.method} ${e.route.path}`)}${e.sure ? '' : ' ?'}"| ${id(e.to.name)}`);
+    const a = node(`app:${e.from.name}`, e.from.name, ['[', ']']);
+    const b = node(`app:${e.to.name}`, e.to.name, ['[', ']']);
+    const text = `${e.call.method === 'ANY' ? e.route.method : e.call.method} ${e.route.path}${e.sure ? '' : ' ?'}`;
+    const k = `${a}|${b}|${text}`;
+    arrows.set(k, { a, b, text, n: (arrows.get(k)?.n || 0) + 1 });
   }
+  for (const { a, b, text, n } of arrows.values()) lines.push(`  ${a} -->|"${label(text)}${n > 1 ? ` ×${n}` : ''}"| ${b}`);
   for (const o of outside) {
-    node(id(o.from.name), o.from.name, ['[', ']']);
-    const key = id(`ext ${o.host}`);
-    node(key, o.host, ['(', ')']);
+    const a = node(`app:${o.from.name}`, o.from.name, ['[', ']']);
+    const key = node(`host:${o.host}`, o.host, ['(', ')']);
     const what = [...new Set(o.calls.map((c) => `${c.method} ${c.path}`))];
-    lines.push(`  ${id(o.from.name)} -.->|"${label(what.slice(0, 2).join(', ') + (what.length > 2 ? ` +${what.length - 2}` : ''))}"| ${key}`);
+    lines.push(`  ${a} -.->|"${label(what.slice(0, 2).join(', ') + (what.length > 2 ? ` +${what.length - 2}` : ''))}"| ${key}`);
   }
   return lines.join('\n');
 }

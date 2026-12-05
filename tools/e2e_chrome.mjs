@@ -91,7 +91,7 @@ try {
   // as a user would on the setup page: where the clones are
   await evaluate(worker, `chrome.storage.sync.set({ roots: [${JSON.stringify(roots)}] })`);
   await evaluate(worker, `mfvOpen(${JSON.stringify({ url: page, title: '', selection: '' })})`);
-  const reply = await evaluate(worker, `chrome.storage.session.get(null).then((s) => JSON.stringify(Object.values(s).at(-1)?.reply))`);
+  const reply = await evaluate(worker, `chrome.storage.session.get(null).then((s) => JSON.stringify(s[(s.opens || []).at(-1)]?.reply ?? Object.values(s).at(-1)?.reply))`);
   check('the helper answers the extension', JSON.parse(reply || '{}').ok, reply?.slice(0, 160));
   const view = await attach((t) => t.type === 'page' && t.url.startsWith(`chrome-extension://${id}/viewer/`));
   await send('Runtime.enable', {}, view);
@@ -158,7 +158,7 @@ try {
     const before = new Set((await send('Target.getTargets')).targetInfos.map((t) => t.targetId));
     await evaluate(worker, `chrome.storage.session.clear()`);
     await evaluate(worker, `mfvOpen(${JSON.stringify({ url: process.env.AZURE_PAGE, title: '', selection: '', text: '', apiOrigin: process.env.AZURE_API })})`);
-    check('an Azure DevOps page does not ask the helper', !(await evaluate(worker, `chrome.storage.session.get(null).then((s) => !!Object.values(s).at(-1)?.reply)`)));
+    check('an Azure DevOps page does not ask the helper', !(await evaluate(worker, `chrome.storage.session.get(null).then((s) => !!s[(s.opens || []).at(-1)]?.reply)`)));
     const az = await attach((t) => t.type === 'page' && t.url.includes('/viewer/') && !before.has(t.targetId), 20000);
     await send('Runtime.enable', {}, az);
     const waitAz = async (expr, ms = 60000) => {

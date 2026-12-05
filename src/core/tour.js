@@ -24,7 +24,8 @@ export function runTour(steps) {
 
     function place() {
       const el = shown[i].target();
-      if (!visible(el)) return;
+      // gone meanwhile (the layout changed): the next step that is still there
+      if (!visible(el)) { const next = shown.findIndex((x, j) => j > i && visible(x.target())); if (next > 0) go(next); return; }
       const r = el.getBoundingClientRect();
       const pad = 4;
       Object.assign(light.style, { left: `${r.left - pad}px`, top: `${r.top - pad}px`, width: `${r.width + pad * 2}px`, height: `${r.height + pad * 2}px` });
@@ -40,6 +41,7 @@ export function runTour(steps) {
     }
     function go(n) {
       i = Math.max(0, Math.min(n, shown.length - 1));
+      shown[i].target()?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
       title.textContent = shown[i].title;
       text.textContent = shown[i].text;
       count.textContent = `${i + 1} of ${shown.length}`;
@@ -56,10 +58,15 @@ export function runTour(steps) {
     function end() {
       shade.remove();
       removeEventListener('resize', place);
+      removeEventListener('scroll', place, true);
+      observer.disconnect();
       document.removeEventListener('keydown', key, true);
       resolve();
     }
     addEventListener('resize', place);
+    addEventListener('scroll', place, true);   // any scrolling box: the light follows what it is on
+    const observer = new ResizeObserver(() => place());
+    observer.observe(document.body);
     document.addEventListener('keydown', key, true);
     go(0);
   });
