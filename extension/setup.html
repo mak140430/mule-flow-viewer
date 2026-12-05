@@ -22,9 +22,9 @@
           <li>Install <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">Python 3.8+</a> and
             <a href="https://git-scm.com/downloads" target="_blank" rel="noopener">git</a>.
             The <a href="https://github.com/mulesoft/data-weave-cli" target="_blank" rel="noopener">DataWeave CLI</a> is optional (running scripts).</li>
-          <li>In the <span class="mono">helper</span> folder that came with the extension, run
-            <pre class="code"><code id="install-cmd">python3 install.py</code></pre>
-            (on Windows: <span class="mono">py install.py</span>).</li>
+          <li>In a terminal, run
+            <pre class="code"><code class="install-cmd"></code></pre>
+            <span class="muted install-what"></span></li>
           <li><a id="recheck">Check again</a></li>
         </ol>
       </div>
@@ -33,6 +33,11 @@
       <h2>The button opens the viewer in</h2>
       <div id="open-in" class="seg"><button data-v="tab">A new tab</button><button data-v="panel">The side panel</button></div>
       <p class="muted">The side panel stays next to the page; drag its edge to resize it. Right-click a page for the other one.</p>
+    </section>
+    <section class="setup-card">
+      <h2>Arrow on the right edge of repository pages</h2>
+      <div id="edge" class="seg"><button data-v="on">On</button><button data-v="off">Off</button></div>
+      <p class="muted">It slides the viewer in over the page, as wide as you drag it. <span id="edge-github" hidden>GitHub needs your permission first: <a id="edge-github-allow">show it on GitHub</a>.</span></p>
     </section>
     <section id="tokens" class="setup-card" hidden>
       <h2>GitHub token</h2>
@@ -63,11 +68,10 @@
           <p class="muted os-note" data-os="mac">No Homebrew? <a href="https://www.python.org/downloads/" target="_blank" rel="noopener">python.org</a> has an installer; git comes with <span class="mono">xcode-select --install</span>.</p>
         </li>
         <li data-check="helper">
-          <h3>Register the helper <span class="check" data-for="helper"></span></h3>
-          <p class="muted">In the folder you unzipped (the one with <span class="mono">extension</span> and <span class="mono">helper</span> in it), run:</p>
-          <div class="os-cmd" data-os="mac linux"><pre class="code"><code>python3 helper/install.py</code></pre></div>
-          <div class="os-cmd" data-os="win"><pre class="code"><code>py helper\install.py</code></pre></div>
-          <p class="muted">For your user only, no admin rights. Moved the folder later? Run it again.</p>
+          <h3>Install the helper <span class="check" data-for="helper"></span></h3>
+          <p class="muted">In a terminal, run:</p>
+          <pre class="code"><code class="install-cmd"></code></pre>
+          <p class="muted install-what"></p>
         </li>
         <li data-check="dw">
           <h3>DataWeave CLI <span class="check" data-for="dw"></span></h3>

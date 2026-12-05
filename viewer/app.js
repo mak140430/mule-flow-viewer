@@ -1,4 +1,6 @@
-import { loadProject } from '../src/core/project.js';
+import { loadProject, Project } from '../src/core/project.js';
+import { renderDiagram } from '../src/core/diagram.js';
+import { surfaceOf, buildServiceMap, flowsReached, describeMap } from '../src/core/service-map.js';
 import { Icons } from '../src/core/icons.js';
 import { renderConfig } from '../src/core/render.js';
 import { renderDetails, renderDwlDetails } from '../src/core/details.js';
@@ -24,8 +26,9 @@ import { walkFlow, scriptsOf } from '../src/core/model.js';
 import { modulePath } from '../src/core/dataweave.js';
 import { createAsk } from '../src/core/ask.js';
 import { mergeRevisions, mergedAdapter, overlayAdapter, resultOf, markedText } from '../src/core/merge.js';
-import { createChanges, unifiedDiff, countChanges, isStableBranch, validBranchName, rebaseChanges, mergeEdit } from '../src/core/edits.js';
+import { createChanges, unifiedDiff, countChanges, isStableBranch, validBranchName, rebaseChanges, mergeEdit, removeElement } from '../src/core/edits.js';
 import { renderMergeView } from '../src/core/merge-view.js';
+import { parseBranchTask, taskBranchName, describeTask, branchTaskHint } from '../src/core/branch-task.js';
 import { conflictPrompt, parseSuggestion } from '../src/core/merge-ai.js';
 import { header, section, dwIcon } from '../src/core/details.js';
 import { renderPlaygroundView, addPlayground } from '../src/core/playground.js';
@@ -39,6 +42,11 @@ import { impact } from '../src/core/impact.js';
 import { renderOverview } from '../src/core/overview.js';
 import { elementSvg, elementPng, saveBlob } from '../src/core/export-image.js';
 import { localFolderAdapter } from '../src/adapters/local-folder.js';
+import { createConnectorPanel, DRAG_TYPE } from '../src/core/connector-panel.js';
+import { runTour, offerTour } from '../src/core/tour.js';
+import { xmlEditor, elementNames } from '../src/core/xml-editor.js';
+import { parseXml } from '../src/core/xml.js';
+import { dropConnector, withDependency, dependencyOf } from '../src/core/connectors.js';
 
 // before anything takes fetch: secure:: keys and values never leave this computer (secure.js)
 guardSecrets();
@@ -165,6 +173,30 @@ async function route() {
   await drawRoute();
   ask?.refresh();
   paintChangesButton();
+  if (live && !prefs.get('tour') && !document.querySelector('.tour-offer, .tour')) offerTour({ onStart: startTour, onAnswer: () => prefs.set('tour', 'answered') });
+}
+
+// ------------------------------------------------------------------ tour
+
+const TOUR = [
+  ['.sidebar', 'Files and flows', 'Every Mule file and flow of the project. Click one to draw it on the canvas.'],
+  ['#main', 'The canvas', 'Each flow as a card: its source, its steps left to right, its error handling below. Click a step for its settings, the errors it can raise and its history.'],
+  ['#palette-open', 'Go anywhere', 'Jump to a flow, file or branch, or paste a link to a file or pull request. ⌘K from anywhere.'],
+  ['#xml-toggle', 'XML', 'The file’s XML under the canvas, with the selected step’s lines marked.'],
+  ['#history', 'History', 'Commits and pull requests: what each one changed, drawn on the canvas.'],
+  ['#grid-toggle', 'Branches', 'The elements that differ between branches, side by side, before a merge.'],
+  ['#overview-toggle', 'Overview', 'The app at a glance: entry points and their errors, the systems it calls, properties per environment, library versions, and how it calls the owner’s other apps.'],
+  ['#checks-toggle', 'Checks', 'What is worth a second look: missing flows or files, secrets in plain text, entry points without error handling, and more, marked on the canvas too.'],
+  ['#play-toggle', 'Playground', 'Run your own DataWeave against inputs and variables you give it.'],
+  ['#connectors-toggle', 'Connectors', 'Drag a connector’s operation onto a flow to add it, with its configuration and pom dependency.'],
+  ['#ask-toggle', 'Ask', 'Ask Claude Code or Codex about what is open, or ask for a change. Uses the local helper.'],
+  ['#changes-toggle', 'Changes', 'Your changes, kept in this browser until you push them to a feature branch. Nothing goes to main.'],
+];
+
+function startTour() {
+  prefs.set('tour', 'answered');
+  document.querySelector('.tour-offer')?.remove();
+  return runTour(TOUR.map(([sel, title, text]) => ({ target: () => document.querySelector(sel), title, text })));
 }
 
 async function drawRoute() {
@@ -219,6 +251,9 @@ async function drawRoute() {
   $('overview-toggle').classList.toggle('active', !!s.app);
   $('checks-toggle').classList.toggle('active', !!s.checks);
   $('play-toggle').classList.toggle('active', !!s.play);
+  // the canvas takes connectors dropped on it: the working copy, or the branch with its kept changes
+  const canvasView = !s.changes && !(s.merge && mergeOf(s)) && !s.grid && !s.search && !s.app && !s.checks && !s.play && !(s.trace && project.flows.has(s.trace));
+  paintConnectors(canvasView && (!rev || rev === CHANGES) && !at);
   if (s.impact && rev) return renderImpactRoute();
   if (s.text && rev) return renderTextRoute(s);
   if (s.changes) return renderChangesRoute(s, seq);
@@ -777,6 +812,16 @@ function renderXml(file, s) {
   xml = null;
   const config = project.configFor(file);
   const pane = $('xml');
+  if (editing) {
+    // the editor stays while its file and branch are drawn (each change kept redraws the canvas)
+    if (editing.file === file && editing.branch === changesBranch()) {
+      pane.hidden = false;
+      if (!pane.contains(editing.editor.el)) { pane.querySelector('.xml-view')?.remove(); pane.append(editing.editor.el); }
+      return;
+    }
+    endEdit(false);
+  }
+  pane.querySelector('.xml-edit')?.remove();
   pane.hidden = !xmlShown() || !config;
   $('xml-toggle').classList.toggle('active', xmlShown());
   pane.querySelector('.xml-view')?.remove();
@@ -786,9 +831,118 @@ function renderXml(file, s) {
     p.set('L', from === to ? `${from}` : `${from}-${to}`);
     window.history.replaceState(null, '', `#${p}`);
     pointAt(from, to);
-  }, adapter.versions && project === live ? elementHistory(file) : null);
+  }, adapter.versions && project === live ? elementHistory(file) : null, canEdit() ? (anchor) => startEdit(file, anchor) : null);
   pane.append(xml.el);
   if (s.sel) showLines(s.sel, false);
+}
+
+// ------------------------------------------------------------------ editing the XML
+
+let editing = null;   // {file, branch, editor, store, base}
+let keepTimer = 0;
+
+/** The file can be edited here: a code host with branches, the working copy or the branch with its changes. */
+const canEdit = () => !!(live && adapter?.branches && (project === live || readHash().rev === CHANGES));
+
+async function startEdit(file, anchor) {
+  log.branches ??= await adapter.branches();
+  const view = viewBranch();
+  const store = workBranch(view) ? changesFor(workBranch(view)) : await chooseWorkBranch(anchor, view);
+  if (!store) return;
+  const base = await branchText(store.branch, file);
+  const kept = store.textOf(file);
+  const text = kept !== undefined ? kept : base;
+  if (text == null) return anchor.after(h('span.xml-edit-error', ` ${file} is not on ${store.branch}.`));
+  const editor = xmlEditor({
+    text,
+    state: `Changes go to ${store.branch}`,
+    data: () => editData(file, editor.value()),
+    onInput: (t) => keepLater(t),
+    ai: ask ? { on: () => prefs.get('xml.ai') === '1', toggle: (on) => prefs.set('xml.ai', on ? '1' : ''), suggest: aiSuggest } : null,
+    onDone: () => endEdit(true),
+  });
+  editing = { file, branch: store.branch, editor, store, base };
+  prefs.set('xml', '1');
+  const pane = $('xml');
+  pane.hidden = false;
+  pane.querySelector('.xml-view')?.remove();
+  pane.append(editor.el);
+  editor.focus();
+}
+
+/** The text, when it parses, kept as the branch's change; then the canvas shows the branch with it. */
+function keepLater(text) {
+  clearTimeout(keepTimer);
+  const ed = editing;
+  keepTimer = setTimeout(() => {
+    if (editing !== ed) return;
+    try { parseXml(text); } catch (e) { ed.editor.setError(`Not kept: ${e.message}`); return; }
+    ed.editor.setError(null);
+    ed.store.set(ed.file, ed.base, text);
+    const s = readHash();
+    const ref = ed.branch === log.branches?.current ? null : ed.branch;
+    if (s.rev === CHANGES && (s.ref || null) === ref) route();
+    else writeHash({ file: ed.file, flow: s.flow, rev: CHANGES, ref }, true);
+  }, 500);
+}
+
+function endEdit(redraw) {
+  clearTimeout(keepTimer);
+  if (editing && redraw) {
+    // what was typed last, if it parses
+    const text = editing.editor.value();
+    try { parseXml(text); editing.store.set(editing.file, editing.base, text); } catch { /* not kept: said already */ }
+  }
+  editing?.editor.el.remove();
+  editing = null;
+  if (redraw) { rendered.rev = null; route(); }
+}
+
+// what the editor suggests: the project's own words, read once per project
+const editWords = new WeakMap();
+function editData(file, text) {
+  if (!editWords.has(project)) {
+    const attrs = new Map();
+    const names = new Set();
+    for (const c of project.configs) {
+      let root;
+      try { root = parseXml(c.source).root; } catch { continue; }
+      const walk = (n) => {
+        names.add(n.qname);
+        if (!attrs.has(n.qname)) attrs.set(n.qname, new Set());
+        for (const a of Object.keys(n.attrs)) if (!a.startsWith('xmlns')) attrs.get(n.qname).add(a);
+        n.children.forEach(walk);
+      };
+      root.children.forEach(walk);
+    }
+    const properties = [...new Set(project.propertyFiles.flatMap((pf) => Object.keys(pf.values)))].sort();
+    editWords.set(project, { attrs, names: [...names], properties });
+  }
+  const w = editWords.get(project);
+  return {
+    elements: elementNames(text, catalog.connectors, w.names),
+    attributes: (q) => [...(w.attrs.get(q) || [])],
+    configs: [...project.globals.keys()].sort(),
+    flows: [...project.flows.keys()].filter((n) => n).sort(),
+    properties: w.properties,
+  };
+}
+
+// The AI's suggestion where the caret is: one short request through Ask's assistant, its own chat (a fresh one
+// every few requests, so the conversation stays small), the quickest model
+let suggestChat = { id: '', uses: 0 };
+async function aiSuggest(before, after, signal) {
+  if (!suggestChat.id || suggestChat.uses >= 8) suggestChat = { id: `xmlsuggest${Math.random().toString(36).slice(2, 10)}`, uses: 0 };
+  suggestChat.uses++;
+  const text = `You complete Mule 4 XML as the developer types, like an editor's inline suggestion. Below is the file, with ⟨CURSOR⟩ where the caret is. Reply with ONLY the text to insert at the cursor: no explanation, no code fence, no text that is already before or after the cursor. Complete the current line, or add the next element or few lines that clearly follow. Match the file's indentation. If nothing fits, reply with nothing.\n\n${before.slice(-6000)}⟨CURSOR⟩${after.slice(0, 2000)}`;
+  const r = await ask.run({ chat: suggestChat.id, text, fast: true, signal });
+  if (r.error || signal.aborted) return '';
+  let s = r.text.replace(/^```[a-z]*\n?|\n?```\s*$/g, '');
+  if (!s.trim() || s.length > 1200) return '';
+  // what the model repeated of the line before the caret
+  const line = before.slice(before.lastIndexOf('\n') + 1);
+  if (line.trim() && s.startsWith(line)) s = s.slice(line.length);
+  return s.replace(/\s+$/, '');
 }
 
 /** "20" or "20-25" (also GitHub's "L20-L25") -> [20, 25] */
@@ -977,7 +1131,7 @@ function setupXmlPane() {
 function renderPanel(s) {
   const panel = $('panel');
   const ctx = { project, icons, env, diff, engine, compareEngine: diff ? engine : null, onNavigate: navigate, onSelect: select, openDwl, close: closePanel, askKey, toggleWide, openPlayground,
-    onAsk: () => ask.about(),
+    onAsk: () => ask.about(), onDelete: diff || !live || !adapter?.branches ? null : deleteElement,
     onTrace: diff ? null : (name) => writeHash({ file: readHash().file, trace: name }, true), usedBy: diff ? null : usedByOwn(), onImage: exportFlow };
   if (diff?.conflicts && s.vs) {
     const current = log.branches?.current;
@@ -1369,6 +1523,9 @@ function renderOverviewRoute(s) {
     libraryFlows: libs || new Map(),
     libraryTexts: [...new Set([...(libs?.values() || [])].map((x) => x.project))].flatMap((p) => [...p.texts.values()]),
     libraryMap: adapter.libraryMap || null,
+    services: adapter.ownerApps ? servicesFor : null,
+    renderDiagram: (text) => h('div.md', renderDiagram(text, () => h('div.md-code', h('pre.code', h('code', text))), (t) => navigator.clipboard?.writeText(t))),
+    askScenario: ask ? ({ files, question }) => ask.withFiles(files, question) : null,
     repoName: adapter.repo || adapter.name,
     askKey,
     hasKey: (e) => !!keyFor(e),
@@ -1381,6 +1538,93 @@ function renderOverviewRoute(s) {
   $('main').replaceChildren(renderOverview(ctx));
   $('main').scrollTop = 0;
 }
+
+/**
+ * The owner's apps as one system (service-map.js), for the Overview's Services tab: this app as it is on screen,
+ * the others from their default branches, properties of the environment picked (or each app's first). Read once per
+ * project and environment.
+ */
+let servicesCache = null;
+function servicesFor(onProgress) {
+  const key = `${projectKey()}|${env}`;
+  if (servicesCache?.key === key) { adapter.ownerApps(onProgress); return servicesCache.p; }
+  const shown = project;
+  const p = (async () => {
+    const apps = await adapter.ownerApps(onProgress);
+    const self = String(adapter.repo || adapter.name || '').toLowerCase();
+    const projects = new Map();
+    const meta = new Map();
+    const surfaces = [];
+    const add = (name, proj, info) => {
+      const e = proj.environments.includes(env) ? env : (proj.environments[0] || '');
+      const s = surfaceOf(name, proj, e);
+      projects.set(s, proj);
+      meta.set(s, info);
+      surfaces.push(s);
+      return s;
+    };
+    for (const a of apps) add(a.name, a.name.toLowerCase() === self ? shown : new Project(a.texts, catalog), a);
+    const here = surfaces.find((s) => s.name.toLowerCase() === self) || add(adapter.repo || adapter.name, shown, { url: '' });
+    return {
+      map: buildServiceMap(surfaces),
+      here,
+      reaches: (app, flow) => flowsReached(projects.get(app), flow),
+      // the files the flows are in, named with their app so the model tells the apps apart
+      files: (app, names) => {
+        const proj = projects.get(app);
+        const paths = new Set([...names].map((n) => proj.flows.get(n)?.file).filter(Boolean));
+        return [...paths].map((path) => ({ path: `${app.name}/${path}`, text: proj.texts.get(path) || '' }));
+      },
+      urlOf: (app) => meta.get(app)?.url || '#',
+    };
+  })();
+  servicesCache = { key, p };
+  p.catch(() => { if (servicesCache?.p === p) servicesCache = null; });
+  return p;
+}
+
+/**
+ * Repositories tagged in Ask: each one's Mule XML, then its pom and property files, named with the app (orders-sapi/
+ * src/main/mule/api.xml), within a budget per app; first a service-map.md of how they and this app call each other.
+ */
+const TAGGED_BUDGET = 120_000;   // characters of one tagged app's files
+const askRepos = {
+  names: async () => {
+    const self = String(adapter.repo || adapter.name || '').toLowerCase();
+    return (await adapter.ownerRepos()).filter((n) => n.toLowerCase() !== self).sort((a, b) => a.localeCompare(b));
+  },
+  files(names) {
+    // asked again with each question (and each time what is sent is primed): the same tags give the same files
+    const key = `${projectKey()}|${env}|${names.join('|')}`;
+    if (askRepos.last?.key !== key) {
+      const p = askRepos.read(names);
+      askRepos.last = { key, p };
+      p.catch(() => { if (askRepos.last?.p === p) askRepos.last = null; });
+    }
+    return askRepos.last.p;
+  },
+  async read(names) {
+    const envOf = (proj) => (proj.environments.includes(env) ? env : (proj.environments[0] || ''));
+    const read = await Promise.all(names.map((n) => adapter.ownerApp(n).catch(() => null)));
+    const apps = read.filter(Boolean);
+    const here = surfaceOf(adapter.repo || adapter.name, project, envOf(project));
+    const surfaces = [here, ...apps.map((a) => { const p = new Project(a.texts, catalog); return surfaceOf(a.name, p, envOf(p)); })];
+    const missing = names.filter((n, i) => !read[i]);
+    const files = [{ path: 'tagged-repos-map.md', text: describeMap(buildServiceMap(surfaces))
+      + (missing.length ? `\nNot read (not a Mule app, or not readable): ${missing.join(', ')}\n` : '') }];
+    const order = (p) => (p.startsWith('src/main/mule/') ? 0 : p === 'pom.xml' ? 1 : 2);
+    for (const a of apps) {
+      let left = TAGGED_BUDGET;
+      for (const path of [...a.texts.keys()].sort((x, y) => order(x) - order(y) || x.localeCompare(y))) {
+        const text = a.texts.get(path) || '';
+        if (!text || text.length > left) continue;
+        left -= text.length;
+        files.push({ path: `${a.name}/${path}`, text });
+      }
+    }
+    return files;
+  },
+};
 
 /** A branch's commits for the Commits overview, read once per repository. */
 const commitLists = new WeakMap();
@@ -1626,14 +1870,15 @@ function mergeNames(s) {
   return { source: s.ref || b.current || 'this branch', target: s.into || b.default || 'the target' };
 }
 
-/** A merge preview of source into target (branch names), from where they split. */
-async function mergeInto(target, source) {
+/** A merge preview of source into target (branch names), from where they split; list: open on its files and conflicts. */
+async function mergeInto(target, source, { list = false } = {}) {
   const { tips, current } = log.branches;
-  if (!tips[target] || !tips[source] || !adapter.mergeBase) return;
+  if (!tips[target] || !tips[source] || !adapter.mergeBase) return false;
   const base = await adapter.mergeBase(tips[target], tips[source]).catch(() => null);
-  if (!base) return;
+  if (!base) return false;
   const s = readHash();
-  writeHash({ file: s.file, flow: s.flow, merge: s.merge, rev: tips[source], base, vs: tips[target], into: target, ref: source === current ? null : source }, true);
+  writeHash({ file: s.file, flow: s.flow, merge: list ? '1' : s.merge, rev: tips[source], base, vs: tips[target], into: target, ref: source === current ? null : source }, true);
+  return true;
 }
 
 /** The diff bar's "into" (the target) and conflicts buttons. */
@@ -1692,6 +1937,7 @@ async function renderMergeRoute(s, seq) {
     return;
   }
   if (seq !== routeSeq) return;
+  const task = taskOf(mergeNames(s));
   const open = (path) => {
     const at = { file: s.file, flow: s.flow };
     if (/\.xml$/.test(path) && /^src\/main\/mule\//.test(path)) writeHash({ file: path }, true);
@@ -1705,7 +1951,9 @@ async function renderMergeRoute(s, seq) {
     onResult: () => openCommit(MERGED),
     suggest: ask ? (f, n) => suggestResolution(s, m, f, n) : null,
     who: () => ask?.who() || '',
-    pushBar: adapter.push ? () => mergePushBar(s, m, files) : null,
+    pushBar: adapter.push ? () => mergePushBar(s, m, files, task) : null,
+    // a branch task asks for every conflict's fix once, on opening
+    autoSuggest: !!(task && ask && !m.autoSuggested && (m.autoSuggested = true)),
   }));
 }
 
@@ -1713,7 +1961,7 @@ async function renderMergeRoute(s, seq) {
  * The merge result pushed as a new branch: a merge commit of the target's tip and the source's, so a pull request
  * from it into the target has nothing left to resolve.
  */
-function mergePushBar(s, m, files) {
+function mergePushBar(s, m, files, task) {
   const names = mergeNames(s);
   const source = s.rev === MERGED ? s.from : s.rev;
   const key = `mfv.pushed.${projectKey()}|merge:${m.key}`;
@@ -1721,7 +1969,7 @@ function mergePushBar(s, m, files) {
   try { pushed = JSON.parse(sessionStorage.getItem(key) || 'null'); } catch { /* none */ }
   const short = (b) => b.replace(/^origin\//, '').replace(/^(feature|bugfix|hotfix)\//, '');
   return renderPushBar({
-    branch: `merge/${short(names.source)}-into-${short(names.target)}`, nameable: true, pushed,
+    branch: task?.name || `merge/${short(names.source)}-into-${short(names.target)}`, nameable: true, pushed,
     valid: (b) => pushBlock(b) || (tipOf(b) ? `${b} exists already: name a new branch for the merge.` : ''),
     message: `Merge ${names.source.replace(/^origin\//, "")} into ${names.target.replace(/^origin\//, "")}`,
     target: names.target.replace(/^origin\//, ''),
@@ -1743,6 +1991,65 @@ function mergePushBar(s, m, files) {
     setToken: setWriteToken,
     onPushed: (r, target) => afterPush('', r, target, key),
   });
+}
+
+// ------------------------------------------------------------------ branch tasks asked in Ask (branch-task.js)
+
+const taskKey = (target, source) => `mfv.task.${projectKey()}|${target}|${source}`;
+/** The branch task that opened the merge of source into target, if one did: {name} of the branch to push. */
+function taskOf({ source, target }) {
+  try { return JSON.parse(sessionStorage.getItem(taskKey(target, source)) || 'null'); } catch { return null; }
+}
+
+const knownBranches = () => [...new Set([...Object.keys(log.branches?.tips || {}), ...(log.branches?.branches || [])])];
+
+/** Ask's card for a branch task: what it will do, the new branch's name (editable), and Start. Nothing is pushed here. */
+function branchTaskView(task, asQuestion) {
+  const name = h('input.mono.ask-task-name', { value: taskBranchName(task), spellcheck: 'false', 'aria-label': 'New branch' });
+  const steps = h('div.ask-task-steps');
+  const why = h('div.ask-task-why');
+  const start = h('button.run-button', 'Start');
+  const problem = () => {
+    if (!adapter?.branches || (task.merge && !adapter.mergeBase)) return 'Branch tasks need a repository with branches.';
+    for (const b of [task.from, task.merge].filter(Boolean)) if (log.branches && !tipOf(b)) return `${b} is not a branch here.`;
+    const n = name.value.trim();
+    return pushBlock(n) || (tipOf(n) || newBranches().includes(n) ? `${n} exists: name a new branch.` : '');
+  };
+  const paint = () => {
+    steps.textContent = describeTask(task, name.value.trim() || '…');
+    why.textContent = problem();
+    start.disabled = !!why.textContent;
+  };
+  name.oninput = paint;
+  start.onclick = async () => {
+    log.branches ??= await adapter.branches();
+    paint();
+    if (start.disabled) return;
+    const n = name.value.trim();
+    start.disabled = true;
+    if (task.merge) {
+      sessionStorage.setItem(taskKey(task.from, task.merge), JSON.stringify({ name: n }));
+      if (!await mergeInto(task.from, task.merge, { list: true })) { why.textContent = `Could not find where ${task.from} and ${task.merge} split.`; start.disabled = false; return; }
+      why.textContent = '';
+      steps.textContent = `Merging ${task.merge} into ${task.from}: use or change each suggested fix, then push to ${n}.`;
+    } else {
+      // a new branch with nothing on it yet: what is changed on the canvas now is kept for it
+      const store = changesFor(n);
+      if (!store.meta?.isNew) store.setMeta({ isNew: true, from: task.from, fromSha: tipOf(task.from) });
+      if (isStable(task.from)) sessionStorage.setItem(`mfv.work.${projectKey()}|${task.from}`, n);
+      paintChangesButton();
+      const s = readHash();
+      writeHash({ file: s.file, flow: s.flow, rev: CHANGES, ref: n }, true);
+      steps.textContent = `${n} started from ${task.from.replace(/^origin\//, '')}: changes you make now are kept for it, to push from Changes.`;
+    }
+    start.textContent = 'Started';
+    name.disabled = true;   // the push bar has the name now: it is changed there
+  };
+  if (!log.branches && adapter?.branches) adapter.branches().then((b) => { log.branches ??= b; paint(); }, () => {});
+  paint();
+  return h('div.ask-task',
+    h('div.ask-task-head', h('strong', 'Branch task'), h('span.spacer'), h('button.link', { onclick: asQuestion, title: 'Send it to the assistant as a question instead' }, 'Ask instead')),
+    steps, h('label.ask-task-row', h('span.muted', 'New branch'), name), why, h('div.ask-task-actions', start));
 }
 
 // ------------------------------------------------------------------ changes kept in this browser (edits.js)
@@ -1841,6 +2148,23 @@ async function keepScript(anchor, source, script) {
   return { branch: store.branch };
 }
 
+/** Deletes an element from its file, as a kept change on the branch changes go to; then shows it on the canvas. */
+async function deleteElement(item, anchor) {
+  const config = project.configFor(item.file);
+  if (!config) return;
+  log.branches ??= await adapter.branches();
+  const view = viewBranch();
+  const store = workBranch(view) ? changesFor(workBranch(view)) : await chooseWorkBranch(anchor, view);
+  if (!store) return;
+  const kept = store.textOf(item.file);
+  const before = kept !== undefined ? kept : await branchText(store.branch, item.file);
+  const r = before == null ? { error: `${item.file} is not on ${store.branch}.` } : removeElement(before, config.source, item.node);
+  if (r.error) { anchor.closest('.details')?.querySelector('.details-head')?.after(h('p.notice', r.error)); return; }
+  store.set(item.file, before, r.text);
+  const s = readHash();
+  writeHash({ file: s.file, flow: s.flow, rev: CHANGES, ref: store.branch === log.branches?.current ? null : store.branch }, true);
+}
+
 /** The branch whose kept changes the address is about: the one drawn with them, else where changes go now. */
 function changesBranch(s = readHash()) {
   return s.rev === CHANGES ? (s.ref || log.branches?.current || '') : workBranch();
@@ -1888,7 +2212,7 @@ async function renderChangesRoute(s, seq) {
       onOpen: openPath,
       head: [h('div.merge-head',
         h('strong', branch),
-        h('span.muted', [meta?.isNew ? `new, from ${meta.from}` : null, 'not pushed'].filter(Boolean).join(' · ')),
+        h('span.muted', [meta?.isNew ? `new branch from ${meta.from}` : null, meta?.isNew ? `${meta.from} is not changed` : null, 'not pushed'].filter(Boolean).join(' · ')),
         h('span.spacer'),
         h('button', { title: 'A patch of every change, for git apply', onclick: (e) => { navigator.clipboard?.writeText(store.patch()); e.target.textContent = 'Copied'; } }, 'Copy as patch'),
         h('button', { onclick: () => { if (confirm(`Discard every change kept for ${branch}?`)) { store.clear(); draw(); } } }, 'Discard all'),
@@ -2000,6 +2324,7 @@ async function showPalette() {
       ['History', () => $('history').click(), adapter.history],
       ['Show or hide the XML', () => $('xml-toggle').click(), true],
       ['Light or dark theme', () => $('theme').click(), true],
+      ['Tour of the viewer', () => startTour(), true],
       ['DataWeave playground', () => $('play-toggle').click(), true],
       // the icon pack is in the toolbar on wide screens only
       ...[...icons.packs].map(([id, pk]) => [`Icons: ${pk.name}`, () => { $('icon-pack').value = id; $('icon-pack').onchange(); }, icons.packs.size > 1]),
@@ -2010,6 +2335,133 @@ async function showPalette() {
 }
 
 // ------------------------------------------------------------------ theme
+
+// ------------------------------------------------------------------ connectors
+
+let connPanel = null;
+let connWanted = false;   // opened, and not closed since: it comes back with the canvas
+let connOn = false;       // the view is a canvas that takes drops
+
+/** Prefixes the project already uses: listed first. */
+function connectorsUsed() {
+  const out = new Set();
+  for (const g of project.globals.values()) if (g.key?.includes(':')) out.add(g.key.split(':')[0]);
+  for (const { item } of project.byId.values()) if (item.key?.includes(':')) out.add(item.key.split(':')[0]);
+  return out;
+}
+
+function showConnectors(show) {
+  connWanted = show;
+  if (show && !connPanel) {
+    connPanel = createConnectorPanel({ catalog: catalog.connectors, icons, onClose: () => showConnectors(false) });
+    document.querySelector('.center').append(connPanel.el);
+  }
+  if (connPanel) {
+    connPanel.el.hidden = !(show && connOn);
+    document.querySelector('.center').classList.toggle('conn-open', !connPanel.el.hidden);
+    if (show && connOn) { connPanel.refresh(connectorsUsed()); connPanel.focus(); }
+  }
+  $('connectors-toggle').classList.toggle('active', show && connOn);
+}
+
+function paintConnectors(on) {
+  connOn = !!on && !!adapter?.branches && !!live;
+  $('connectors-toggle').hidden = !connOn;
+  if (connPanel) connPanel.el.hidden = !(connWanted && connOn);
+  document.querySelector('.center')?.classList.toggle('conn-open', !!connPanel && !connPanel.el.hidden);
+  $('connectors-toggle').classList.toggle('active', connWanted && connOn);
+  if (connOn && connWanted && connPanel) connPanel.refresh(connectorsUsed());
+}
+
+// not a place for a step: inside an error handler's list, a router's routes
+const NOT_AFTER = /:(on-error-propagate|on-error-continue|when|otherwise|route|error-handler)$/;
+
+/** Where a drag is over: {el, file, item, into} for an operation, {el, file, newFlow} for a source; null: not here. */
+function dropTarget(e) {
+  if (!connOn || !e.dataTransfer?.types.includes(DRAG_TYPE)) return null;
+  const canvas = e.target.closest?.('.canvas');
+  if (!canvas) return null;
+  const file = diff ? e.target.closest('section.diff-file')?.dataset.file : rendered.canvas;
+  if (!file || !project.configFor(file)) return null;
+  if (document.body.classList.contains('dragging-source')) return { el: canvas, file, newFlow: true };
+  const el = e.target.closest('[data-id]');
+  if (!el || !canvas.contains(el)) return null;
+  const hit = project.byId.get(el.dataset.id);
+  if (!hit || hit.item.diff === 'removed') return null;
+  const into = hit.item === hit.flow;
+  if (into ? hit.item.kind === 'error-handler' : NOT_AFTER.test(hit.item.key || '')) return null;
+  return { el, file, item: hit.item, into };
+}
+
+function clearDropMark() {
+  document.querySelectorAll('.drop-target').forEach((x) => x.classList.remove('drop-target'));
+}
+
+function setupConnectors() {
+  $('connectors-toggle').onclick = () => showConnectors(!connWanted || connPanel?.el.hidden);
+  const main = $('main');
+  main.addEventListener('dragover', (e) => {
+    const t = dropTarget(e);
+    if (!t) { clearDropMark(); return; }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!t.el.classList.contains('drop-target')) { clearDropMark(); t.el.classList.add('drop-target'); }
+  });
+  main.addEventListener('dragleave', (e) => { if (!main.contains(e.relatedTarget)) clearDropMark(); });
+  main.addEventListener('drop', async (e) => {
+    const t = dropTarget(e);
+    clearDropMark();
+    document.body.classList.remove('dragging-source', 'dragging-op');
+    if (!t) return;
+    e.preventDefault();
+    let d;
+    try { d = JSON.parse(e.dataTransfer.getData(DRAG_TYPE)); } catch { return; }
+    const entry = catalog.connectors[d.prefix];
+    if (entry) await addConnector(entry, d.op, d.kind, t);
+  });
+}
+
+function connNotice(text) {
+  connPanel?.el.querySelector('.conn-notice')?.remove();
+  if (text && connPanel) connPanel.el.querySelector('.conn-head').after(h('p.notice.conn-notice', text));
+}
+
+/**
+ * A connector's operation dropped on the canvas: the element, its namespace, a configuration when the project has
+ * none of its kind, and the pom dependency, as kept changes of the branch that takes them. Shown with them after.
+ */
+async function addConnector(entry, op, kind, t) {
+  connNotice('');
+  const config = project.configFor(t.file);
+  log.branches ??= await adapter.branches();
+  const view = viewBranch();
+  const store = workBranch(view) ? changesFor(workBranch(view)) : await chooseWorkBranch($('connectors-toggle'), view);
+  if (!store) return;
+  const kept = store.textOf(t.file);
+  const before = kept !== undefined ? kept : await branchText(store.branch, t.file);
+  if (before == null) return connNotice(`${t.file} is not on ${store.branch}.`);
+  let name = `${entry.prefix}-${op}-flow`;
+  for (let n = 2; project.flows.has(name); n++) name = `${entry.prefix}-${op}-flow-${n}`;
+  const where = kind === 'source' ? { newFlow: name } : t.into ? { into: t.item.node } : { after: t.item.node };
+  const configs = [...project.globals.values()].map((g) => ({ key: g.key, name: g.name }));
+  const r = dropConnector(before, config.source, where, entry, op, configs);
+  if (r.error) return connNotice(r.error);
+  store.set(t.file, before, r.text);
+  const dep = dependencyOf(entry);
+  const pomKept = store.textOf('pom.xml');
+  const pom = pomKept !== undefined ? pomKept : await branchText(store.branch, 'pom.xml').catch(() => null);
+  let note = '';
+  if (pom != null) {
+    const p = withDependency(pom, dep);
+    if (p.added) {
+      store.set('pom.xml', pom, p.text);
+      if (dep.guessed) note = `${dep.artifactId} went into the pom with groupId ${dep.groupId}, a guess: check it in Changes.`;
+    }
+  } else note = `No pom.xml on ${store.branch}: add ${dep.artifactId} ${dep.version} to it.`;
+  const s = readHash();
+  writeHash({ file: t.file, flow: s.flow, rev: CHANGES, ref: store.branch === log.branches?.current ? null : store.branch }, true);
+  if (note) setTimeout(() => connNotice(note), 0);
+}
 
 function setupTheme() {
   const button = $('theme');
@@ -2228,6 +2680,7 @@ async function boot() {
   setupPanelResize();
   setupSidebar();
   setupTheme();
+  setupConnectors();
   $('palette-open').onclick = showPalette;
   setupAsk();
   document.addEventListener('keydown', (e) => {
@@ -2439,6 +2892,13 @@ function setupAsk() {
     baseText: (store, path) => branchText(store.branch, path),
     viewText: (path) => branchText(viewBranch(), path),
     viewBranch,
+    branchTask: {
+      parse: (text) => (adapter?.branches ? parseBranchTask(text, knownBranches()) : null),
+      hint: (text) => (adapter?.branches ? branchTaskHint(text, knownBranches()) : null),
+      view: branchTaskView,
+    },
+    // the owner's other repositories, to tag in a question (@name): null where there is no owner to list (a clone)
+    get repos() { return adapter?.ownerRepos && adapter.ownerApp ? askRepos : null; },
     openChanges: () => writeHash({ file: readHash().file, changes: '1' }, true),
     setupUrl: location.protocol === 'chrome-extension:' ? chrome.runtime.getURL('setup.html') : null,
     prefs,
@@ -2492,7 +2952,11 @@ async function extensionSession() {
       const here = new URLSearchParams(location.hash.slice(1));
       here.set('s', key);
       here.set('keep', '1');
-      await chrome.tabs.create({ url: chrome.runtime.getURL(`viewer/index.html#${here}`) });
+      // Chrome caps the side panel's width (the page beside it keeps a minimum): full screen is a window of its own,
+      // that moves, resizes and goes full screen like any other
+      // sized to the screen: Chrome on macOS ignores state 'maximized' for a new window
+      const { availLeft: left = 0, availTop: top = 0, availWidth: width, availHeight: height } = screen;
+      await chrome.windows.create({ url: chrome.runtime.getURL(`viewer/index.html#${here}`), type: 'popup', left, top, width, height });
       chrome.sidePanel.close?.({ windowId: +panelWindow }).catch(() => {});
     };
   }

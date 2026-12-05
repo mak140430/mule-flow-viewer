@@ -27,7 +27,8 @@ export function renderPushBar(opts) {
 
   function form() {
     const message = h('input.push-message', { value: opts.message, spellcheck: 'true', placeholder: 'What the change does (the commit message)', 'aria-label': 'Commit message' });
-    const name = opts.nameable ? h('input.push-branch.mono', { value: opts.branch, spellcheck: 'false', 'aria-label': 'Branch' }) : null;
+    // a nameable branch is a new one, cut from the branch the changes were made on (which is not changed)
+    const name = opts.nameable ? h('input.push-branch.mono', { value: opts.branch, spellcheck: 'false', 'aria-label': 'New branch' }) : null;
     const button = h('button.run-button.push-go');
     const why = h('span.push-error');
     const ask = h('div.push-ask');   // a token asked for: not an error, a step
@@ -78,7 +79,7 @@ export function renderPushBar(opts) {
       opts.onPushed?.({ ...r, title }, target);
       done({ ...r, title });
     };
-    root.replaceChildren(...[message, name, button, why, ask].filter(Boolean));
+    root.replaceChildren(...[message, name && h('label.push-branch-field', h('span.muted', 'New branch'), name), button, why, ask].filter(Boolean));
     paint();
     if (!message.value) message.focus();
   }

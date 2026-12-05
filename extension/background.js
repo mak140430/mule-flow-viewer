@@ -150,6 +150,29 @@ chrome.runtime.onUpdateAvailable.addListener(async ({ version }) => {
   await chrome.storage.session.set({ updateReady: version });
 });
 
+// ------------------------------------------------------------------ the edge tab (edge.js)
+
+// GitHub pages get it only once the setup page was allowed to show it there (github.com is an optional permission:
+// a required one would have Chrome turn the extension off for everyone until they accepted it)
+const GITHUB = { id: 'edge-github', matches: ['https://github.com/*'], js: ['edge.js'], runAt: 'document_idle' };
+async function edgeOnGitHub() {
+  const allowed = await chrome.permissions.contains({ origins: GITHUB.matches });
+  const registered = (await chrome.scripting.getRegisteredContentScripts({ ids: [GITHUB.id] })).length > 0;
+  if (allowed && !registered) await chrome.scripting.registerContentScripts([GITHUB]);
+  if (!allowed && registered) await chrome.scripting.unregisterContentScripts({ ids: [GITHUB.id] });
+}
+chrome.permissions.onAdded.addListener(() => edgeOnGitHub().catch(() => {}));
+chrome.permissions.onRemoved.addListener(() => edgeOnGitHub().catch(() => {}));
+chrome.runtime.onInstalled.addListener(() => edgeOnGitHub().catch(() => {}));
+
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg?.type !== 'edge-open' || sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0) return false;
+  const tab = sender.tab;
+  const page = { url: tab.url || msg.url || '', title: tab.title || msg.title || '', selection: String(msg.selection || ''), text: String(msg.text || '').slice(0, 8000) };
+  busy(tab.id, () => openPage(page, { urlOnly: true })).then((url) => reply({ url }), (e) => reply({ error: e.message }));
+  return true;
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type !== 'panel-page' || !own(sender.url || '')) return false;
   panelPage(msg.windowId).then(reply, (e) => reply({ error: 'failed', message: e.message }));

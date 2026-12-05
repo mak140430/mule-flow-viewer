@@ -5,7 +5,8 @@ import { readsDirectly } from './src/adapters/remote.js';
 
 export const HOST = 'mule_flow_viewer.helper';
 // openIn: where the toolbar button opens the viewer, 'tab' or 'panel' (Chrome's side panel, next to the page)
-export const DEFAULTS = { roots: [], openIn: 'tab' };
+// edge: the arrow on the right edge of code host pages (edge.js)
+export const DEFAULTS = { roots: [], openIn: 'tab', edge: true };
 
 export const ask = (msg) => chrome.runtime.sendNativeMessage(HOST, msg)
   .catch((e) => ({ ok: false, error: 'no-helper', message: e.message }));

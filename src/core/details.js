@@ -9,6 +9,8 @@ import { placeholderKeys } from './properties.js';
 import { renderRunner } from './runner.js';
 import { scriptSource } from './script-history.js';
 
+const TRASH = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>';
+
 export const HIDDEN_ATTRS = /^(xmlns(:.*)?|xsi:schemaLocation|doc:id|doc:name)$/;
 
 /**
@@ -19,7 +21,8 @@ export function renderDetails(item, ctx) {
   const config = ctx.project.configFor(item.file);
   const isFlow = ['flow', 'sub-flow', 'error-handler'].includes(item.kind) && item.name !== undefined;
   return h('div.details',
-    header(ctx.icons.url(item.key), isFlow ? item.name : item.label, item.key, ctx),
+    header(ctx.icons.url(item.key), isFlow ? item.name : item.label, item.key,
+      ctx.onDelete && ['processor', 'router', 'scope', 'flow-ref'].includes(item.kind) ? { ...ctx, deleteThis: (e) => ctx.onDelete(item, e.currentTarget) } : ctx),
     item.kind === 'flow-ref' ? flowRefTarget(item, ctx) : null,
     attributes(item.node, ctx),
     item.routes ? routes(item) : null,
@@ -51,6 +54,7 @@ export function header(icon, title, subtitle, ctx) {
     h('img', { src: icon, alt: '' }),
     h('div', h('h2', title), h('div.muted.mono', subtitle)),
     ctx.onAsk ? h('button.ask-step', { title: 'Ask Claude Code or Codex about this', onclick: ctx.onAsk }, 'Ask') : null,
+    ctx.deleteThis ? h('button.close.delete-step', { title: 'Delete: kept with your changes, pushed only when you push', 'aria-label': 'Delete', onclick: ctx.deleteThis, html: TRASH }) : null,
     ctx.toggleWide ? h('button.close.wide-toggle', { title: 'Full window (Esc to leave)', onclick: ctx.toggleWide }) : null,
     h('button.close', { title: 'Close', onclick: ctx.close }, '×'));
 }

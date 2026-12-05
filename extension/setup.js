@@ -2,23 +2,66 @@
 
 import { ask, openPage, DEFAULTS } from './open.js';
 
-// where the helper is published (set by tools/build_extension.py --helper-url for store builds); empty: it came in the zip
-const HELPER_DOWNLOAD = '';
+// the helper of this version is published with the GitHub release v<version> (tools/build_extension.py)
+const RELEASES = 'https://github.com/mak140430/mule-flow-viewer/releases/download';
+const VERSION = chrome.runtime.getManifest().version;
+
+/**
+ * The one command that installs, or updates, the helper: from this version's release for an installed extension,
+ * from the folder it came in for one loaded from a folder (whose version may not be released).
+ */
+async function installCommand() {
+  const [{ os }, self] = await Promise.all([chrome.runtime.getPlatformInfo(), chrome.management.getSelf()]);
+  const url = `${RELEASES}/v${VERSION}/install-helper.py`;
+  const what = `Downloads helper ${VERSION} from the project's GitHub releases, checks it, and registers it for your user only (no admin rights). Run it again to update it.`;
+  return {
+    command: os === 'win' ? `py -c "import urllib.request as u; exec(u.urlopen('${url}').read())"` : `curl -fsSL ${url} | python3 -`,
+    // loaded unpacked (a source checkout, or a version not released yet): its own helper folder works too
+    what: self.installType === 'development' ? `${what} From a source checkout: ${os === 'win' ? 'py helper\\install.py' : 'python3 helper/install.py'}.` : what,
+  };
+}
+
+/** A copy button on every command of `root`. */
+function copyButtons(root) {
+  root.querySelectorAll('pre.code').forEach((pre) => {
+    if (pre.querySelector('.copy')) return;
+    const copy = Object.assign(document.createElement('button'), { className: 'copy', textContent: 'Copy' });
+    copy.onclick = async () => { await navigator.clipboard.writeText(pre.querySelector('code').textContent.trim()); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1400); };
+    pre.append(copy);
+  });
+}
+
+async function fillInstall(root) {
+  const { command, what } = await installCommand();
+  root.querySelectorAll('.install-cmd').forEach((c) => { c.textContent = command; });
+  root.querySelectorAll('.install-what').forEach((c) => { c.textContent = what; });
+  copyButtons(root);
+}
+
+/** A helper older than this extension (it may lack what this version asks of it). */
+const older = (v) => {
+  const a = String(v || '0').split('.').map(Number);
+  const b = VERSION.split('.').map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) < (b[i] || 0);
+  return false;
+};
 
 const $ = (id) => document.getElementById(id);
 const lines = (text) => text.split('\n').map((l) => l.trim()).filter(Boolean);
 
 async function helperStatus() {
   const r = await ask({ type: 'ping' });
-  $('install').hidden = r.ok;
+  const old = r.ok && older(r.version);
+  $('install').hidden = r.ok && !old;
+  if (!$('install').hidden) await fillInstall($('install'));
   $('helper').replaceChildren();
   if (!r.ok) {
     $('helper').textContent = 'Not installed (or not reachable). Install it once:';
     return false;
   }
   const ok = document.createElement('span');
-  ok.className = 'helper-ok';
-  ok.textContent = `Running · version ${r.version}`;
+  ok.className = old ? 'feature-warn' : 'helper-ok';
+  ok.textContent = old ? `Version ${r.version}, older than this extension: update it with the command below` : `Running · version ${r.version}`;
   $('helper').append(ok, ` · Python ${r.python} · git ${r.git || 'NOT FOUND (needed)'}`);
   features();
   return true;
@@ -114,6 +157,16 @@ async function settings() {
   const mark = (v) => $('open-in').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
   mark(openIn);
   $('open-in').querySelectorAll('button').forEach((b) => { b.onclick = async () => { await chrome.storage.sync.set({ openIn: b.dataset.v }); mark(b.dataset.v); }; });
+  // the edge tab (edge.js): on Azure DevOps, GitLab and Bitbucket as installed; GitHub once allowed
+  const github = { origins: ['https://github.com/*'] };
+  const paintEdge = async () => {
+    const { edge } = await chrome.storage.sync.get(DEFAULTS);
+    $('edge').querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.v === (edge ? 'on' : 'off')));
+    $('edge-github').hidden = !edge || await chrome.permissions.contains(github);
+  };
+  $('edge').querySelectorAll('button').forEach((b) => { b.onclick = async () => { await chrome.storage.sync.set({ edge: b.dataset.v === 'on' }); paintEdge(); }; });
+  $('edge-github-allow').onclick = async () => { await chrome.permissions.request(github).catch(() => false); paintEdge(); };
+  paintEdge();
   const { tokens = {} } = await chrome.storage.local.get('tokens');
   $('tokens').hidden = !tokens['github.com'];
   $('forget-token').onclick = async () => {
@@ -128,22 +181,11 @@ async function settings() {
 async function guide() {
   const box = $('guide');
   box.hidden = false;
-  if (HELPER_DOWNLOAD) {
-    const where = box.querySelector('[data-check="helper"] p.muted');
-    where.replaceChildren('Download ', Object.assign(document.createElement('a'), { href: HELPER_DOWNLOAD, target: '_blank', rel: 'noopener', textContent: 'the helper' }),
-      ', unzip it, and in that folder run:');
-    box.querySelectorAll('[data-check="helper"] code').forEach((c) => { c.textContent = c.textContent.replace(/helper[\/\\]install\.py/, 'install.py'); });
-  }
+  await fillInstall(box);
   const { os } = await chrome.runtime.getPlatformInfo();
   const mine = os === 'mac' ? 'mac' : os === 'win' ? 'win' : 'linux';
   box.querySelectorAll('[data-os]').forEach((el) => { el.hidden = !el.dataset.os.split(' ').includes(mine); });
-  // a copy button on every command
-  box.querySelectorAll('pre.code').forEach((pre) => {
-    if (pre.querySelector('.copy')) return;
-    const copy = Object.assign(document.createElement('button'), { className: 'copy', textContent: 'Copy' });
-    copy.onclick = async () => { await navigator.clipboard.writeText(pre.innerText.replace(/Copy$/, '').trim()); copy.textContent = 'Copied'; setTimeout(() => { copy.textContent = 'Copy'; }, 1400); };
-    pre.append(copy);
-  });
+  copyButtons(box);
   const mark = (name, state, text) => {
     const el = box.querySelector(`.check[data-for="${name}"]`);
     el.className = `check ${state}`;
@@ -155,7 +197,7 @@ async function guide() {
     if (box.hidden) return;
     const r = await ask({ type: 'ping' });
     if (r.ok) {
-      mark('helper', 'ok', `✓ version ${r.version}`);
+      mark('helper', older(r.version) ? 'bad' : 'ok', older(r.version) ? `version ${r.version}: run it again to update` : `✓ version ${r.version}`);
       mark('python', r.git ? 'ok' : 'bad', r.git ? `✓ Python ${r.python} · git ${r.git}` : `Python ${r.python} · git not found`);
       mark('dw', r.dw ? 'ok' : 'off', r.dw ? `✓ ${r.dw}` : 'not installed');
       $('guide-status').textContent = r.git ? 'Helper ready.' : 'git is still missing.';

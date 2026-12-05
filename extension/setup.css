@@ -31,8 +31,12 @@ body.setup { display: block; overflow: auto; }
 .guide-section + p { margin: 4px 0 10px; padding: 0 24px; }
 .guide-steps h3 { margin: 0 0 4px; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .guide-steps p { margin: 4px 0; }
-.guide-steps pre.code { position: relative; margin: 8px 0; padding-right: 70px; }
-.guide-steps .copy { position: absolute; right: 6px; top: 6px; height: 24px; font-size: 11px; padding: 0 9px; }
+.guide-steps pre.code, .setup-card pre.code { position: relative; padding-right: 70px; }
+.guide-steps pre.code { margin: 8px 0; }
+/* the install command is one long line: wrapped, never under the Copy button */
+pre.code:has(.install-cmd) { white-space: pre-wrap; word-break: break-all; overflow: visible; }
+pre.code:has(.install-cmd) code { white-space: inherit; }
+.guide-steps .copy, .setup-card .copy { position: absolute; right: 6px; top: 6px; height: 24px; font-size: 11px; padding: 0 9px; }
 .guide-steps textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); margin-top: 6px; }
 .check { font: 500 11.5px var(--sans); padding: 1px 8px; border-radius: 10px; }
 .check.ok { color: var(--add); background: var(--add-soft); }
@@ -43,10 +47,10 @@ body.setup { display: block; overflow: auto; }
 .guide-foot { display: flex; align-items: center; gap: 12px; padding: 14px 24px 20px; border-top: 1px solid var(--border); }
 .setup-url { word-break: break-all; font-size: 12px; margin: 4px 0 10px; }
 
-#open-in { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); }
-#open-in button { height: 26px; border: 0; box-shadow: none; background: none; color: var(--muted); border-radius: 7px; }
-#open-in button.active { color: var(--text); background: var(--surface); box-shadow: var(--shadow-sm), 0 0 0 1px var(--border); }
-#open-in + p { margin: 8px 0 0; }
+#open-in, #edge { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg); }
+#open-in button, #edge button { height: 26px; border: 0; box-shadow: none; background: none; color: var(--muted); border-radius: 7px; }
+#open-in button.active, #edge button.active { color: var(--text); background: var(--surface); box-shadow: var(--shadow-sm), 0 0 0 1px var(--border); }
+#open-in + p, #edge + p { margin: 8px 0 0; }
 
 /* the side panel while it gets the page */
 .panel-wait { min-height: 100vh; display: grid; place-items: center; padding: 24px; text-align: center; }

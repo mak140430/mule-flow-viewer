@@ -9,10 +9,14 @@
 5. Choose the visibility: Public, Unlisted (anyone with the link) or Private (your Google Workspace domain or listed
    testers). Then submit it for review, which usually takes a few days.
 6. Once it's approved, add the store's extension id to `EXTENSION_IDS` in `helper/install.py`, so the helper accepts
-   it. Then publish the helper zip (`dist/store/mule-flow-viewer-helper-<version>.zip`) as a GitHub release asset.
-   Rebuild with `--helper-url <its download link>` so the setup guide links to it.
+   it.
+7. Publish the GitHub release `v<version>` with `dist/store/install-helper.py` and
+   `dist/store/mule-flow-viewer-helper-<version>.zip` as assets. The setup guide's install command downloads
+   `install-helper.py` by that tag, and it fetches the helper zip and checks its SHA-256 (written in at build time),
+   so publish the two files from the same build.
 
-To ship an update, raise `version` in `extension/manifest.json`, rebuild, and upload the new zip under **Package**.
+To ship an update, raise `version` in `extension/manifest.json`, rebuild, publish release `v<version>` (step 7)
+before or with the store update, and upload the new zip under **Package**.
 
 # Store listing: what to paste where
 
@@ -73,6 +77,9 @@ To retake them: `python3 tools/demo/make_demo_repo.py <folder>/orders-api`, then
 - `contextMenus`: the "Open in Mule Flow Viewer" item on the page's right-click menu.
 - Host permissions `https://dev.azure.com/*`, `https://*.visualstudio.com/*`, `https://gitlab.com/*`, `https://bitbucket.org/*`, `https://api.github.com/*`: the viewer reads the repository you opened (files, branches, commits), its libraries and the other repositories of the same owner (for "used by") from that host's API, signed in as you are in this browser (GitHub: with the read-only token you give it). Only read requests after your click; the one write is when you press Push: one commit to a feature branch you named (never a stable branch, never forced), with your browser sign-in where the host allows it or a token you enter for that session.
 - Host permission `http://127.0.0.1/*`: the optional helper's server on your own computer.
+- Content script on `https://dev.azure.com/*`, `https://*.visualstudio.com/*`, `https://gitlab.com/*`, `https://bitbucket.org/*` (and `https://github.com/*`, an optional permission asked for only when you turn it on in the settings): adds a small arrow on the right edge of repository pages. Clicking it reads the page's URL, selected text and header text, as the toolbar button does, and shows the viewer over the page in a frame of the extension's own page. It does not read or change the page otherwise; the settings turn it off.
+- Third-party code: `viewer/vendor/mermaid.min.js` is the unmodified `dist/mermaid.min.js` of the npm package mermaid@12.4.1 (MIT); it draws diagrams in answers and is loaded only from the extension.
+- Web accessible resources `viewer/index.html`, `setup.html` (on those hosts only): the pages that frame shows.
 
 **Remote code:** "No, I am not using remote code". All code is in the package.
 

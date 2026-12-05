@@ -5,8 +5,9 @@
 
 import { h } from './dom.js';
 import { renderMarkdown } from './markdown.js';
+import { renderDiagram } from './diagram.js';
 import { parseEdit, applyEdit, unifiedDiff, countChanges } from './edits.js';
-import { pickFile } from './branch-picker.js';
+import { pickFile, pickRepo } from './branch-picker.js';
 
 export const INSTALL = {
   claude: {
@@ -39,8 +40,8 @@ function hashOf(text) {
 
 const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
 const prettyModel = (m = '') => {
-  const c = /^claude-([a-z]+)-(\d+)-(\d+)/.exec(m);
-  return c ? `${c[1][0].toUpperCase()}${c[1].slice(1)} ${c[2]}.${c[3]}` : m.replace(/\[.*\]$/, '').replace(/^gpt/i, 'GPT');
+  const c = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?!\d)/.exec(m);
+  return c ? `${c[1][0].toUpperCase()}${c[1].slice(1)} ${c[2]}${c[3] ? `.${c[3]}` : ''}` : m.replace(/\[.*\]$/, '').replace(/^gpt/i, 'GPT');
 };
 const ICON = (d) => {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -91,6 +92,8 @@ export function createAsk(ctx) {
   let chat = null;            // {id, turns: [{q, label, answers: {provider: {text, model, ms, error, stopped}}}]}
   let chatKey = null;
   let extras = [];            // [{path, text?}] added by hand
+  let tagged = [];            // the owner's other repositories tagged (@name): their files go too
+  let repoNames = null;       // Promise<[name]> of the owner's repositories, listed once
   let autoOff = false;
   const running = new Map();  // provider -> AbortController
   const views = new WeakMap(); // answer -> {md, foot}
@@ -117,12 +120,13 @@ export function createAsk(ctx) {
     btn('clean', 'Clean session: forget this conversation and start over', newChat), btn('min', 'Minimize', () => setMode('min')), maxBtn, btn('close', 'Close', close));
   const log = h('div.ask-log');
   const chips = h('div.ask-chips');
+  const taskHint = h('div.ask-task-hint', { hidden: true });
   const input = h('textarea.ask-input', { rows: 1, placeholder: 'Ask a question, or describe a change', spellcheck: 'true' });
   const sendBtn = h('button.ask-send', { type: 'submit', title: 'Send (Enter)' }, 'Send');
   const form = h('form.ask-form', { onsubmit: (e) => { e.preventDefault(); if (running.size) stop(); else send(input.value); } }, input, sendBtn);
   const fileInput = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => { attach([...fileInput.files]); fileInput.value = ''; } });
   const edges = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map((d) => h(`div.ask-edge.ask-edge-${d}`, { onpointerdown: (e) => resize(e, d) }));
-  const el = h('div.ask', { hidden: true, role: 'dialog', 'aria-label': 'Ask' }, head, log, h('div.ask-foot', chips, form), fileInput, edges);
+  const el = h('div.ask', { hidden: true, role: 'dialog', 'aria-label': 'Ask' }, head, log, h('div.ask-foot', chips, taskHint, form), fileInput, edges);
   document.body.append(el);
 
   head.addEventListener('pointerdown', drag);
@@ -132,7 +136,13 @@ export function createAsk(ctx) {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running.size) send(input.value); }
     if (e.key === 'Escape') { e.stopPropagation(); if (running.size) stop(); else close(); }
   });
-  input.addEventListener('input', grow);
+  input.addEventListener('input', (e) => {
+    grow();
+    paintTaskHint();
+    // "@" at the start or after a space: pick one of the owner's repositories to tag
+    const at = input.selectionStart;
+    if (ctx.repos && e.inputType === 'insertText' && e.data === '@' && (at === 1 || /\s/.test(input.value[at - 2]))) tagRepo(at);
+  });
   el.addEventListener('keydown', (e) => { if (e.key === 'Escape') e.stopPropagation(); });
   el.addEventListener('dragover', (e) => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); el.classList.add('dropping'); } });
   el.addEventListener('dragleave', (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove('dropping'); });
@@ -260,6 +270,23 @@ export function createAsk(ctx) {
 
   const modelOf = (id) => prefs.get(`ask.model.${id}`) || '';
 
+  // An alias (opus, or Default) is whichever model is latest: the exact one it answered with last, to name it by
+  const isAlias = (model) => !/^(claude|gpt|o\d)/i.test(model || '');
+  function resolved(provider, model, exact) {
+    if (!exact || !isAlias(model) || exact === model) return;
+    const key = `ask.resolved.${provider}.${model || 'default'}`;
+    if (prefs.get(key) !== exact) { prefs.set(key, exact); fillProviders(); }
+  }
+  const modelName = (p, m) => {
+    const exact = isAlias(m.id) && prefs.get(`ask.resolved.${p.id}.${m.id || 'default'}`);
+    if (!exact) return m.name;
+    return m.id ? `${prettyModel(exact)} (latest)` : `${m.name} (${prettyModel(exact)})`;
+  };
+  // full model names typed in (Claude Code takes any, with no list of them to offer)
+  const extraOf = (id) => { try { return JSON.parse(prefs.get(`ask.models.${id}`) || '[]'); } catch { return []; } };
+  const modelsOf = (p) => [...(p.models?.length ? p.models : [{ id: '', name: 'Default' }]),
+    ...extraOf(p.id).filter((id) => !(p.models || []).some((m) => m.id === id)).map((id) => ({ id, name: prettyModel(id) }))];
+
   /** Whether an assistant answers: ticked before, else (first use) the one picked last, or both when they were. */
   const isOn = (id) => {
     const v = prefs.get(`ask.on.${id}`);
@@ -314,20 +341,43 @@ export function createAsk(ctx) {
         continue;
       }
       const current = modelOf(p.id) || p.models?.[0]?.id || '';
-      for (const m of p.models?.length ? p.models : [{ id: '', name: 'Default' }]) {
+      for (const m of modelsOf(p)) {
         const on = isOn(p.id) && current === m.id;
-        rows.push(h(`button.ask-menu-row${on ? '.on' : ''}`, { type: 'button', role: 'option', 'aria-selected': String(on), onclick: () => toggle(p, m.id) },
-          h('input', { type: 'checkbox', checked: on, tabindex: -1, 'aria-hidden': 'true' }), `${p.name} · ${m.name}`));
+        rows.push(h(`button.ask-menu-row${on ? '.on' : ''}`, { type: 'button', role: 'option', 'aria-selected': String(on), title: m.id || undefined, onclick: () => toggle(p, m.id) },
+          h('input', { type: 'checkbox', checked: on, tabindex: -1, 'aria-hidden': 'true' }), `${p.name} · ${modelName(p, m)}`));
       }
+      if (p.id === 'claude') rows.push(otherModel(p));
     }
     menu.replaceChildren(...rows);
     const who = chosen().map(({ id, model }) => {
       const p = list.find((x) => x.id === id);
-      return { p, m: (p.models || []).find((x) => x.id === model) || { name: 'Default' } };
+      const m = modelsOf(p).find((x) => x.id === model) || { id: '', name: 'Default' };
+      return { p, name: modelName(p, m) };
     });
-    pickBtn.textContent = who.length > 1 ? who.map((w) => w.m.name).join(' + ') : who.length ? `${who[0].p.name} · ${who[0].m.name}` : 'Choose who answers';
-    pickBtn.setAttribute('aria-label', who.map((w) => `${w.p.name} ${w.m.name}`).join(' and ') || 'Choose who answers');
+    pickBtn.textContent = who.length > 1 ? who.map((w) => w.name).join(' + ') : who.length ? `${who[0].p.name} · ${who[0].name}` : 'Choose who answers';
+    pickBtn.setAttribute('aria-label', who.map((w) => `${w.p.name} ${w.name}`).join(' and ') || 'Choose who answers');
     picks.hidden = !list.length;
+  }
+
+  /** "Other model…": a full model name (claude-opus-5-5), kept in the list and picked. */
+  function otherModel(p) {
+    const row = h('button.ask-menu-row.ask-menu-add', { type: 'button' }, 'Other model…');
+    row.onclick = () => {
+      const input = h('input.ask-model-input.mono', { placeholder: 'Full model name, e.g. claude-opus-5-5', spellcheck: 'false', 'aria-label': 'Model name' });
+      input.onkeydown = (e) => {
+        e.stopPropagation();
+        if (e.key === 'Escape') return fillProviders();
+        if (e.key !== 'Enter') return;
+        const id = input.value.trim();
+        if (!/^[\w.:\[\]-]{1,80}$/.test(id)) { input.setCustomValidity('Not a model name'); input.reportValidity(); return; }
+        prefs.set(`ask.models.${p.id}`, JSON.stringify([...new Set([...extraOf(p.id), id])]));
+        prefs.set(`ask.on.${p.id}`, '0');   // so toggle ticks it
+        toggle(p, id);
+      };
+      row.replaceWith(input);
+      input.focus();
+    };
+    return row;
   }
 
   /** Who answers the next question, with which model: [{id, model}]. */
@@ -351,13 +401,15 @@ export function createAsk(ctx) {
     if (chat && chatKey === key) return;
     chatKey = key;
     extras = [];
+    tagged = [];
+    repoNames = null;   // another project: another owner, maybe
     try { chat = JSON.parse(localStorage.getItem(`mfv.ask.${key}`) || 'null'); } catch { chat = null; }
     if (!chat?.id) chat = { id: randomId(), turns: [] };
   }
 
   function save() {
     const turns = chat.turns.slice(-30).map((t) => ({
-      q: t.q, label: t.label,
+      q: t.q, label: t.label, task: t.task,
       answers: Object.fromEntries(Object.entries(t.answers).map(([p, a]) => [p, { text: a.text, model: a.model, ms: a.ms, error: a.error, stopped: a.stopped }])),
     }));
     // kept in this browser until Clean session: the conversation goes on across flows, reloads and panels
@@ -388,6 +440,9 @@ export function createAsk(ctx) {
       const text = x.text ?? await ctx.read(x.path);
       if (text != null && !files.some((f) => f.path === x.path)) files.push({ path: x.path, text: text.slice(0, FILE_MAX) });
     }
+    if (tagged.length) {
+      for (const f of await (ctx.repos?.files(tagged) ?? Promise.resolve([])).catch(() => [])) if (!files.some((x) => x.path === f.path)) files.push(f);
+    }
     return files;
   }
 
@@ -395,13 +450,13 @@ export function createAsk(ctx) {
     const parts = [];
     const auto = !autoOff && ctx.context();
     if (auto) parts.push(auto.label);
-    parts.push(...extras.map((x) => x.path.split('/').pop()));
+    parts.push(...extras.map((x) => x.path.split('/').pop()), ...tagged.map((n) => `@${n}`));
     return parts.join(', ');
   }
 
   /** The conversation so far as one assistant answered it (a new chat process is told it). */
   function historyFor(id) {
-    return chat.turns.flatMap((t) => {
+    return chat.turns.filter((t) => !t.task).flatMap((t) => {
       const a = (t.answers[id] || Object.values(t.answers)[0]);
       return [{ role: 'user', text: t.q }, ...(a?.text ? [{ role: 'assistant', text: a.text }] : [])];
     });
@@ -431,15 +486,40 @@ export function createAsk(ctx) {
     }, 600);
   }
 
-  async function send(raw) {
+  /** Under the question: it runs as a branch task, or it reads like one but will not, with words that do. */
+  function paintTaskHint() {
+    const r = ctx.branchTask?.hint(input.value);
+    taskHint.hidden = !r;
+    if (!r) return taskHint.replaceChildren();
+    if (r.task) return taskHint.replaceChildren(h('span', 'Runs as a branch task'));
+    const use = () => { input.value = r.example; grow(); paintTaskHint(); input.focus(); };
+    taskHint.replaceChildren(h('span.muted', 'Goes to the assistant as a question. As a branch task: '),
+      h('button.link.mono', { title: r.ready ? 'Use these words' : 'Use these words, then name the branch', onclick: use }, r.example));
+  }
+
+  async function send(raw, { asQuestion = false } = {}) {
     const text = raw.trim();
     const who = chosen();
-    if (!text || running.size || !who.length) return;
+    if (!text || running.size) return;
+    // a branch task ("create a branch from X, pull Y, ..."): run by the viewer, not answered by a model
+    const task = !asQuestion && ctx.branchTask?.parse(text);
+    if (task) {
+      chat.turns.push({ q: text, task, answers: {} });
+      input.value = '';
+      grow();
+      render();
+      scrollDown(true);
+      save();
+      return;
+    }
+    if (!who.length) return;
+    await tagTyped(text);
     const history = historyFor(who[0].id);
     const turn = { q: text, label: contextLabel(), answers: Object.fromEntries(who.map((p) => [p.id, { text: '', streaming: true }])) };
     chat.turns.push(turn);
     input.value = '';
     grow();
+    paintTaskHint();
     render();
     scrollDown(true);
     const files = await gather();
@@ -459,7 +539,7 @@ export function createAsk(ctx) {
       const r = await call('/api/ai/ask', { ...body, provider, chat: chat.id }, ctrl.signal);
       if (r.status === 404) throw Object.assign(new Error('old'), { problem: 'old' });
       if (!r.ok) throw new Error(`The helper answered ${r.status}.`);
-      await readEvents(r, (ev) => event(a, ev));
+      await readEvents(r, (ev) => { event(a, ev); if (ev.type === 'start') resolved(provider, body.model, ev.model); });
       if (a.ms == null && !a.error) a.error = 'The answer stopped before it was complete.';
     } catch (e) {
       if (e.name === 'AbortError') a.stopped = true;
@@ -494,7 +574,8 @@ export function createAsk(ctx) {
    * One question outside the conversation (a merge conflict, say), to the assistant chosen in the window (the first,
    * when both are), with its model and effort. chatId: a chat of the caller's own. -> {text, model, provider, error}
    */
-  async function run({ chat: chatId, text, files = [] }) {
+  /** fast: the quickest model of the assistant, least effort (inline suggestions); signal: to stop it. */
+  async function run({ chat: chatId, text, files = [], fast = false, signal }) {
     if (!status || status.problem) await check();
     const problems = { helper: 'Ask needs the helper (setup page).', old: 'Ask needs a newer helper (setup page).' };
     if (status?.problem) return { error: problems[status.problem] || status.problem };
@@ -503,7 +584,8 @@ export function createAsk(ctx) {
     const out = { text: '', model: '', provider: providerName(who.id) };
     try {
       const { name, branch } = ctx.project();
-      const r = await call('/api/ai/ask', { provider: who.id, model: who.model, effort: effort(), chat: chatId, text, files, history: [], project: { name, branch } });
+      const model = fast && who.id === 'claude' ? 'haiku' : who.model;
+      const r = await call('/api/ai/ask', { provider: who.id, model, effort: fast ? 'low' : effort(), chat: chatId, text, files, history: [], project: { name, branch } }, signal);
       if (!r.ok) return { error: `The helper answered ${r.status}.` };
       await readEvents(r, (ev) => {
         if (ev.type === 'text') out.text += ev.text;
@@ -565,6 +647,7 @@ export function createAsk(ctx) {
     onRef: (r) => { if (mode === 'max') setMode('normal'); ctx.openRef(r); },
     copy,
     edit: (path, body, closed) => editCard(path, body, closed),
+    diagram: renderDiagram,
   };
 
   // ---------------------------------------------------------------- an answer's change to a file
@@ -639,6 +722,13 @@ export function createAsk(ctx) {
   const providerName = (id) => (status?.providers || []).find((p) => p.id === id)?.name || INSTALL[id]?.name || id;
 
   function turnView(t) {
+    if (t.task) {
+      // asked as a question after all: the turn goes, and the model answers it
+      const asQuestion = () => { chat.turns.splice(chat.turns.indexOf(t), 1); send(t.q, { asQuestion: true }); };
+      return h('div.ask-turn',
+        h('div.ask-q', h('div.ask-q-text', t.q)),
+        ctx.branchTask?.view(t.task, asQuestion) || h('p.muted', 'Branch tasks need a branch view.'));
+    }
     const ids = Object.keys(t.answers);
     return h('div.ask-turn',
       h('div.ask-q', h('div.ask-q-text', t.q), t.label ? h('div.ask-q-ctx', t.label) : null),
@@ -693,8 +783,42 @@ export function createAsk(ctx) {
       if (picked === LOCAL) fileInput.click();
       else if (picked && !extras.some((x) => x.path === picked)) { extras.push({ path: picked }); renderChips(); }
     };
-    chips.replaceChildren(...[auto, ...added, add].filter(Boolean));
+    const repos = tagged.map((n, i) => h('span.ask-chip.repo', { title: `${n}: its flows, properties and pom go with each question, with how it and this app call each other` }, `@${n}`,
+      h('button.ask-chip-x', { title: 'Remove', onclick: () => { tagged.splice(i, 1); renderChips(); } }, '×')));
+    const addRepo = ctx.repos && h('button.ask-add', { title: 'Add another repository of this owner: its files go with each question', onclick: () => tagRepo(0) }, '+ Repo');
+    chips.replaceChildren(...[auto, ...added, ...repos, add, addRepo].filter(Boolean));
     prime();   // what is sent changed, or may have
+  }
+
+  /**
+   * Tag one of the owner's repositories. at: where the "@" just typed ends in the input (0: from the + Repo button);
+   * the name picked takes its place there.
+   */
+  async function tagRepo(at) {
+    repoNames ??= ctx.repos.names().catch((e) => { repoNames = null; throw e; });
+    let names;
+    try { names = await repoNames; } catch { return; }
+    const self = ctx.project().name.toLowerCase();
+    const picked = await pickRepo(at ? input : chips.querySelector('.ask-add:last-child') || input, { names: names.filter((n) => n.toLowerCase() !== self && !tagged.includes(n)) });
+    if (at) {
+      const text = picked ? `@${picked} ` : '@';
+      input.value = input.value.slice(0, at - 1) + text + input.value.slice(at);
+      input.setSelectionRange(at - 1 + text.length, at - 1 + text.length);
+      grow();
+    }
+    input.focus();
+    if (picked && !tagged.includes(picked)) { tagged.push(picked); renderChips(); }
+  }
+  /** @names typed in full (without the picker) that are the owner's repositories: tagged too. */
+  async function tagTyped(text) {
+    if (!ctx.repos || !/@[\w.-]/.test(text)) return;
+    repoNames ??= ctx.repos.names().catch((e) => { repoNames = null; throw e; });
+    const names = await repoNames.catch(() => []);
+    const byName = new Map(names.map((n) => [n.toLowerCase(), n]));
+    for (const m of text.matchAll(/(?:^|\s)@([\w.-]+)/g)) {
+      const n = byName.get(m[1].toLowerCase().replace(/[.]+$/, ''));
+      if (n && !tagged.includes(n) && n.toLowerCase() !== ctx.project().name.toLowerCase()) tagged.push(n);
+    }
   }
 
   async function attach(files) {
@@ -761,6 +885,16 @@ export function createAsk(ctx) {
       else renderChips();
     },
     wasOpen: () => sessionStorage.getItem('mfv.ask.open') === '1',
+    /** Ask about files from elsewhere (the service map's scenario): they replace the last such set, the question waits to be sent. */
+    async withFiles(files, question) {
+      if (el.hidden) await open();
+      else if (mode === 'min') setMode('normal');
+      extras = extras.filter((x) => !x.given).concat(files.map((f) => ({ ...f, given: true })));
+      input.value = question;
+      grow();
+      renderChips();
+      input.focus();
+    },
     run,
     /** Who would answer run(): "Claude Code" or "Codex", or '' when neither can. */
     who: () => { const w = chosen()[0]; return w ? providerName(w.id) : ''; },
