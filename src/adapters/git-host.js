@@ -18,6 +18,8 @@
 //                                   one commit on `branch` (new: starts at from; else from is its tip), with the
 //                                   host's API; throws {code: 'token' | 'moved' | 'unsupported', ...}
 //   prUrl(branch, target, title) -> the host's page that opens that pull request (filled in; created there)
+//   comment({path, line, body})  -> {inline}: a comment on the page's pull request at a line of the file's new version
+//                                   (optional; a host that takes those only on changed lines comments on the PR)
 // Commits, trees and blobs never change, so they are kept in Cache Storage: a second look costs no requests.
 
 const HISTORY_PATHS = ['src/main/mule', 'src/main/resources', 'pom.xml'];
@@ -275,6 +277,16 @@ export function flowRefsIn(text) {
 }
 
 /**
+ * Names that tell repositories apart: an Azure DevOps organization or a GitLab group with subgroups may have two
+ * orders-api. Those are named by their id (project/orders-api), except the one on screen, which keeps its name.
+ */
+export function uniqueRepoNames(list) {
+  const count = new Map();
+  for (const r of list) count.set(r.name.toLowerCase(), (count.get(r.name.toLowerCase()) || 0) + 1);
+  return list.map((r) => (count.get(r.name.toLowerCase()) > 1 && !r.self && r.id ? { ...r, name: r.id } : r));
+}
+
+/**
  * The repositories of the same owner (organization, group, workspace), each with its pom.xml: read from its default
  * branch, or where that has none (some keep only a README there) from its newest branches that have one. Read once
  * for every question about them (who calls a library's flow, which library versions each app uses).
@@ -283,7 +295,7 @@ function ownerRepos(host, parentPom) {
   let list = null;
   const poms = new Map();
   return {
-    list: () => (list ??= Promise.resolve().then(() => host.repos?.()).catch(() => []).then((l) => (l || []).filter((r) => r.defaultBranch))),
+    list: () => (list ??= Promise.resolve().then(() => host.repos?.()).catch(() => []).then((l) => uniqueRepoNames((l || []).filter((r) => r.defaultBranch)))),
     /** {rd, other, rev, branch, pom, deps (versions filled in)} | null */
     pomOf(r) {
       if (!poms.has(r.name)) {
@@ -304,7 +316,12 @@ function ownerRepos(host, parentPom) {
           if (!pomId) return null;
           const pom = parsePom(await rd.blob(pomId));
           return { rd, other, rev, branch, pom, deps: await resolvedDeps(pom, parentPom) };
-        })().catch(() => null));
+        })().catch((e) => {
+          // a failure is not "no pom": asked again next time; a used-up limit or a missing token stops the caller
+          poms.delete(r.name);
+          if (e?.code === 'limited' || e?.code === 'token') throw e;
+          return null;
+        }));
       }
       return poms.get(r.name);
     },
@@ -356,7 +373,7 @@ function libraryMapOf(owner) {
   return () => (result ??= (async () => {
     const list = await owner.list();
     const byName = new Map(list.map((r) => [r.name.toLowerCase(), r]));
-    const read = await Promise.all(list.map(async (r) => ({ r, at: await owner.pomOf(r) })));
+    const read = await Promise.all(list.map(async (r) => ({ r, at: await owner.pomOf(r).catch(() => null) })));
     const libs = new Map();
     for (const { r, at } of read) {
       for (const d of at?.deps || []) {
@@ -385,7 +402,8 @@ async function appFilesOf(owner, r) {
   const tree = await (at.rev === r.defaultBranch ? at.other.tree(at.rev, '') : at.rd.tree(at.rev, ''));
   const files = tree.filter((f) => APP_FILE(f.path));
   if (!files.some((f) => f.path.startsWith('src/main/mule/'))) return null;
-  const texts = new Map(await Promise.all(files.map(async (f) => [f.path, await at.rd.blob(f.id).catch(() => '')])));
+  // a file it could not read fails the app (read again next time), rather than leaving it out unseen
+  const texts = new Map(await Promise.all(files.map(async (f) => [f.path, await at.rd.blob(f.id)])));
   return { name: r.name, url: r.url, branch: at.branch, texts };
 }
 
@@ -409,28 +427,43 @@ function ownerAppOf(owner) {
  */
 function ownerAppsOf(owner, one) {
   let result = null;
-  const listeners = new Set();
+  const listeners = new Set();   // of the reading in progress only: let go once it ends
   return (onProgress) => {
-    if (onProgress) listeners.add(onProgress);
-    return (result ??= (async () => {
+    if (onProgress && !result?.settled) listeners.add(onProgress);
+    if (result) return result;
+    const p = (async () => {
       const list = await owner.list();
       let done = 0;
       const out = new Array(list.length).fill(null);
       let next = 0;
+      let failed = 0;
+      let stop = null;   // the host's limit used up (or a token needed): no more requests
       const work = async () => {
-        while (next < list.length) {
+        while (next < list.length && !stop) {
           const i = next++;
           try {
             out[i] = await one(list[i].name);
-          } catch { /* a repository it cannot read is left out */ } finally {
+          } catch (e) {
+            failed++;
+            if (e?.code === 'limited' || e?.code === 'token') stop = e;
+          } finally {
             done++;
             for (const fn of listeners) fn(done, list.length);
           }
         }
       };
       await Promise.all(Array.from({ length: Math.min(6, list.length) }, work));
-      return out.filter(Boolean);
-    })().catch((e) => { result = null; throw e; }));
+      const apps = out.filter(Boolean);
+      // read again next time (what was read is cached per app): the map says it is incomplete
+      if (failed || stop) {
+        result = null;
+        apps.incomplete = stop ? stop.message : `${failed} of ${list.length} repositories could not be read.`;
+      }
+      return apps;
+    })();
+    result = p;
+    p.then(() => { p.settled = true; listeners.clear(); }, () => { if (result === p) result = null; listeners.clear(); });
+    return p;
   };
 }
 
@@ -695,11 +728,19 @@ export async function gitHostAdapter(host, { url = '', dataweave = async () => n
       // one of them by name, and the names of the owner's repositories (for tagging them in Ask)
       ownerApp: ownerApp || undefined,
       ownerRepos: owner ? async () => (await owner.list()).map((r) => r.name) : undefined,
+      // the viewer's adapter for one of them, on its default branch (chores: the same edit in each app)
+      ownerAdapter: owner ? async (repoName) => {
+        const r = (await owner.list()).find((x) => x.name === repoName);
+        if (!r) throw new Error(`${repoName} is not a repository of this owner.`);
+        return gitHostAdapter(r.open());
+      } : undefined,
       libraryVersions: (g, a) => libs.versions(a),
       at: async (other) => make(other),
       dataweave,
       push: host.push ? pushChanges : undefined,
       prUrl: host.prUrl ? async (b, t, title) => host.prUrl(b, t, title) : undefined,
+      // a comment on the page's pull request (only when one is open there), posted on the user's click
+      prComment: pr && host.comment ? (c) => host.comment(c) : undefined,
     };
   }
   return make('');

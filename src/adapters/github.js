@@ -178,6 +178,35 @@ export function githubHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
 
     prUrl: (branch, target, title = '') => `https://github.com/${enc(loc.owner)}/${enc(loc.repo)}/compare/${target.split('/').map(enc).join('/')}...${branch.split('/').map(enc).join('/')}?expand=1${title ? `&title=${enc(title)}` : ''}`,
 
+    /**
+     * A comment on the page's pull request at a line of the new version of a file; where that line is not in its diff
+     * (GitHub takes those only on changed lines), a comment on the pull request naming the line. -> {inline}
+     */
+    async comment({ path, line, body }) {
+      const n = loc.rest[0] === 'pull' && /^\d+$/.test(loc.rest[1] || '') ? loc.rest[1] : null;
+      if (!n) throw new Error('Not a pull request page.');
+      const t = writeTokens['github.com'] || token;
+      const need = `a fine-grained token with Pull requests: Read and write on ${loc.owner}/${loc.repo}`;
+      if (!t) throw askToken('GitHub takes comments from here only with a token.', 'github.com', TOKEN_URL, need);
+      const post = async (url, payload) => {
+        const r = await limit(() => fetch(url, { method: 'POST', credentials: 'omit', body: JSON.stringify(payload),
+          headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json', Authorization: `Bearer ${t}` } }));
+        const json = await r.json().catch(() => null);
+        if (r.status === 401) throw askToken('GitHub refused the token (expired or revoked).', 'github.com', TOKEN_URL, need);
+        if (r.status === 403 || r.status === 404) throw askToken('The token cannot comment on this pull request.', 'github.com', TOKEN_URL, need);
+        return { r, json };
+      };
+      const pr = await call(`${base}/pulls/${n}`);
+      if (line) {
+        const { r, json } = await post(`${base}/pulls/${n}/comments`, { body, commit_id: pr.head.sha, path, line, side: 'RIGHT' });
+        if (r.ok) return { inline: true };
+        if (r.status !== 422) throw new Error(`GitHub answered ${r.status}${json?.message ? `: ${json.message}` : ''}`);
+      }
+      const { r, json } = await post(`${base}/issues/${n}/comments`, { body: `\`${path}${line ? `:${line}` : ''}\`\n\n${body}` });
+      if (!r.ok) throw new Error(`GitHub answered ${r.status}${json?.message ? `: ${json.message}` : ''}`);
+      return { inline: false };
+    },
+
     async pullRequest() {
       if (loc.rest[0] !== 'pull' || !/^\d+$/.test(loc.rest[1] || '')) return null;
       const p = await call(`${base}/pulls/${loc.rest[1]}`);

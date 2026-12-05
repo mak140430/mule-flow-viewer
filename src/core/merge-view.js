@@ -82,6 +82,8 @@ export function renderMergeView(opts) {
     update(res);
     opts.resolutions.set(f.path, res);
     opts.onChange();
+    // a suggestion that arrives after this view was replaced (the route drew the merge again): the shown one repaints
+    if (!root.isConnected) { opts.onStale?.(); return; }
     paint(f);
     paintHead();
   }
@@ -187,7 +189,8 @@ export function renderMergeView(opts) {
       if (f.why !== 'text') continue;
       for (let n = 0; n < f.conflicts; n++) {
         const r = opts.resolutions.get(f.path) || {};
-        if (r.picks?.[n] == null && !r.suggest?.[n]) await suggest(f, n);
+        if (opts.wanted && !opts.wanted()) return;   // the merge is no longer on screen
+        if (r.picks?.[n] == null && (!r.suggest?.[n] || r.suggest[n].error)) await suggest(f, n);
       }
     }
   }
@@ -223,6 +226,7 @@ export function renderMergeView(opts) {
 
   paintHead();
   if (opts.autoSuggest && opts.suggest) setTimeout(suggestAll);
+  root.repaint = () => { sorted.forEach(paint); paintHead(); };
   root.append(head, pushSlot, ...(sorted.length ? sorted.map(paint) : [h('div.empty-state', `${names.source} has nothing ${names.target} does not.`)]));
   return root;
 }

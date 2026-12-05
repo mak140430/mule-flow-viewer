@@ -42,6 +42,8 @@ export function parseBranchTask(text, branches = []) {
   const t = String(text || '');
   if (t.length > 400) return null;   // a long question is a question, not a task
   if (!/\b(create|make|cut|start|new)\b[^.]*\bbranch\b|\bbranch\s+(off|from)\b/i.test(t)) return null;
+  // "how do I create a branch from qa?", "what is new on the branch from qa": questions about branches
+  if (/^\s*(how|what|which|why|where|when|who|is|are|does|do|did|should)\b/i.test(t)) return null;
   const tokens = tokensOf(t);
   const lows = tokens.map((x) => x.toLowerCase());
   const unknown = [];
@@ -64,7 +66,13 @@ export function parseBranchTask(text, branches = []) {
     const w = lows[i];
     const starts = /^(pull|merge|rebase|sync|update)$/.test(w) || (w === 'bring' && lows[i + 1] === 'in');
     if (!starts) continue;
+    // "open a pull request (into qa)", "a merge request": not a branch to bring in
+    if (/^(request|requests|req|pr)$/.test(lows[i + 1] || '')) continue;
+    // "merge it into qa": the new branch into qa, which is a pull request, not a merge done here
+    if (/^(it|that|this)$/.test(lows[i + 1] || '') && lows[i + 2] === 'into') continue;
     const r = branchAfter(tokens, i + (w === 'bring' ? 1 : 0), branches);
+    // "update the README": only pull, merge and rebase name a branch the viewer does not know
+    if (r?.unknown && !/^(pull|merge|rebase)$/.test(w)) continue;
     if (r && r.name !== from) merge = take(r);
   }
 
@@ -72,11 +80,13 @@ export function parseBranchTask(text, branches = []) {
   let name = null;
   const named = /\b(?:named|called|name it|call it)\s+([\w.][\w./-]*)/i.exec(t)
     || /\bbranch\s+(?!from\b|off\b|named\b|called\b)([\w.][\w./-]*\/[\w./-]+|[\w.-]+-[\w./-]+)\s+(?:from|off)\b/i.exec(t)
-    || /\bpush\s+(?:it\s+|that\s+|this\s+)?(?:to|as)\s+(?!(?:it|that|the|a|new|branch)\b)([\w.][\w./-]*)/i.exec(t);
+    || /\bpush\s+(?:it\s+|that\s+|this\s+)?(?:to|as)\s+(?!(?:it|that|the|a|new|branch|origin|upstream|remote|github|gitlab|bitbucket|azure|server)\b)([\w.][\w./-]*)/i.exec(t);
   if (named) name = named[1].replace(/\.+$/, '');
-  if (name && resolve(name, branches)) name = null;   // an existing branch is not a new one's name
+  // an existing branch is not a new one's name: the card says it named another
+  let taken = null;
+  if (name && resolve(name, branches)) { taken = name; name = null; }
 
-  return { from, merge, name, push: /\bpush\b/i.test(t), unknown };
+  return { from, merge, name, push: /\bpush\b/i.test(t), unknown, ...(taken ? { taken } : {}) };
 }
 
 /** A name for the new branch when none was asked: from's own name with what came in, e.g. feature/123-qa-with-qa. */

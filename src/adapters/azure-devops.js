@@ -77,7 +77,7 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
   const site = `azure:${loc.origin}`;
   const tokenUrl = `${loc.origin}/_usersSettings/tokens`;
   const NEED = 'a personal access token with Code: Read & write';
-  async function write(url, body) {
+  async function write(url, body, what = 'push') {
     const pat = writeTokens[site];
     const r = await limit(() => fetch(`${url}?api-version=7.1`, {
       method: 'POST', credentials: pat ? 'omit' : 'include', body: JSON.stringify(body),
@@ -87,7 +87,7 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
     const json = /json/i.test(r.headers.get('content-type') || '') ? await r.json().catch(() => null) : null;
     if (r.status === 401 || r.status === 203 || (r.ok && !json)) {
       throw needToken(pat ? 'Azure DevOps refused the token: it may have expired, or lack Code: Read & write.'
-        : 'Azure DevOps did not take the push with this browser\'s sign-in.', site, tokenUrl, NEED);
+        : `Azure DevOps did not take the ${what} with this browser's sign-in.`, site, tokenUrl, NEED);
     }
     if (!r.ok) {
       const m = json?.message || `Azure DevOps answered ${r.status}`;
@@ -191,6 +191,15 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
 
     prUrl: (branch, target) => `${loc.origin}/${enc(loc.project)}/_git/${enc(loc.repo)}/pullrequestcreate?sourceRef=${enc(branch)}&targetRef=${enc(target)}`,
 
+    /** A comment thread on the page's pull request, at a line of a file's new version. -> {inline} */
+    async comment({ path, line, body }) {
+      const id = /\/pullrequest\/(\d+)/i.exec(page.pathname)?.[1];
+      if (!id) throw new Error('Not a pull request page.');
+      const context = line ? { threadContext: { filePath: `/${path}`, rightFileStart: { line, offset: 1 }, rightFileEnd: { line, offset: 1 } } } : {};
+      await write(`${base}/pullRequests/${id}/threads`, { comments: [{ parentCommentId: 0, content: line ? body : `\`${path}\`\n\n${body}`, commentType: 1 }], status: 1, ...context }, 'comment');
+      return { inline: !!line };
+    },
+
     async pullRequest() {
       const id = /\/pullrequest\/(\d+)/i.exec(page.pathname)?.[1];
       if (!id) return null;
@@ -202,7 +211,7 @@ export function azureHost(loc, { fetch: rawFetch = globalThis.fetch.bind(globalT
     async repos() {
       orgRepos.list ??= call(`${origin}/_apis/git/repositories`).then((r) => r.value || []).catch(() => []);
       return (await orgRepos.list).filter((r) => !r.isDisabled && r.defaultBranch).map((r) => ({
-        name: r.name, url: r.webUrl, defaultBranch: branchName(r.defaultBranch),
+        name: r.name, id: `${r.project.name}/${r.name}`, self: r.project.name === loc.project && r.name === loc.repo, url: r.webUrl, defaultBranch: branchName(r.defaultBranch),
         open: () => azureHost({ ...loc, project: r.project.name, repo: r.name, url: '' }, { fetch: rawFetch, apiOrigin, limit, orgRepos, writeTokens }),
       }));
     },

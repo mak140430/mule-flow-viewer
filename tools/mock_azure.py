@@ -157,8 +157,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(404, "{}")
         rest = path[len(prefix):]
         if rest == "_apis/git/repositories":
+            # an empty repository has no default branch (Azure DevOps leaves it out)
             return self.json({"value": [{"name": n, "project": {"name": opts.project}, "isDisabled": False,
-                                         "defaultBranch": "refs/heads/" + default_branch(r, branches(r)),
+                                         **({"defaultBranch": "refs/heads/" + default_branch(r, branches(r))} if branches(r) else {}),
                                          "webUrl": f"https://dev.azure.com/{opts.org}/{urllib.parse.quote(opts.project)}/_git/{n}"}
                                         for n, r in self.server.repos.items()]})
         m = re.match(r"^([^/]+)/_apis/git/repositories/([^/]+)(/.*)?$", rest)

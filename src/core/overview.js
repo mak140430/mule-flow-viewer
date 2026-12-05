@@ -169,15 +169,27 @@ function propertiesTab(ctx) {
  * ctx.services(onProgress) -> Promise<{map, here, reaches(app, flow), files(app, flows) -> [{path, text}], urlOf(app)}>
  * (service-map.js); ctx.renderDiagram(text); ctx.askScenario({files, question}).
  */
+const BIG_OWNER = 40;   // repositories past which reading them all is asked first (each costs a few requests)
+
 function servicesTab(ctx) {
   const status = h('p.muted', 'Reading the owner’s repositories…');
   const el = h('div.services', status);
+  // many repositories: read once asked (it costs requests of the host's hourly limit), remembered for the session
+  ctx.servicesSize?.().then((n) => {
+    if (n <= BIG_OWNER || ctx.servicesAllowed?.()) return read();
+    el.replaceChildren(h('div.services-ask',
+      h('p', `Reading the ${n} repositories of this owner takes about ${n * 3} requests to the code host, some of its hourly limit.`),
+      h('button.run-button', { onclick: () => { ctx.allowServices?.(); el.replaceChildren(status); read(); } }, `Read ${n} repositories`)));
+  }, read) ?? read();
+  return { el };
+
+  function read() {
   ctx.services((done, total) => { status.textContent = `Reading the owner’s repositories: ${done} of ${total}…`; }).then((svc) => {
     const { map, here } = svc;
     if (!here) return el.replaceChildren(h('p.muted', 'This app is not among the owner’s repositories this view can read.'));
     let start = null;          // a route of this app, or null: all of them
     let whole = false;
-    const pick = h('select', { 'aria-label': 'Start from', onchange: () => { start = here.routes[+pick.value] || null; draw(); } },
+    const pick = h('select', { 'aria-label': 'Start from', onchange: () => { start = pick.value === '' ? null : here.routes[+pick.value] || null; draw(); } },
       h('option', { value: '' }, 'Every entry point of this app'),
       here.routes.map((r, i) => h('option', { value: String(i) }, `${r.method} ${r.path}`)));
     const scope = h('div.seg', ['This app', 'All apps'].map((label, i) => h(`button${i === 0 ? '.active' : ''}`, { onclick: (e) => {
@@ -189,7 +201,8 @@ function servicesTab(ctx) {
     const askBtn = ctx.askScenario ? h('button', { title: 'Ask Claude Code or Codex to explain the scenario, with the flows it goes through in each app' }, 'Ask about it') : null;
     const view = h('div');
     const counts = h('span.muted');
-    el.replaceChildren(h('div.services-bar', pick, scope, h('span.spacer'), counts, askBtn), view);
+    el.replaceChildren(h('div.services-bar', pick, scope, h('span.spacer'), counts, askBtn),
+      svc.incomplete ? h('p.notice', `Some apps are missing: ${svc.incomplete} Open this tab again to read them.`) : '', view);
 
     function scenario() {
       if (whole) return { edges: map.edges, outside: map.outside };
@@ -230,7 +243,7 @@ function servicesTab(ctx) {
     }
     draw();
   }, (e) => el.replaceChildren(h('p.muted', `Could not read them: ${e.message}`)));
-  return { el };
+  }
 }
 
 // ------------------------------------------------------------------ library versions across the owner's apps

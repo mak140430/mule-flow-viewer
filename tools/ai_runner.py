@@ -134,14 +134,22 @@ def compose(sent, fresh, req):
         where = " ".join(x for x in (project.get("name"), f"(branch {project['branch']})" if project.get("branch") else "") if x)
         parts.append(f"The project: {where}.")
     budget = MAX_FILES_CHARS
+    left_out = []
     for f in req.get("files") or []:
         path, text = str(f.get("path") or ""), str(f.get("text") or "")
         seen = digest(text)
-        if not path or sent.get(path) == seen or len(text) > budget:
+        if not path or sent.get(path) == seen:
+            continue
+        if len(text) > budget:
+            left_out.append(path)
             continue
         budget -= len(text)
         sent[path] = seen
         parts.append(f'<file path="{path}">\n{numbered(text)}\n</file>')
+    if left_out:
+        # said, so the answer does not guess at files it never saw
+        shown = ", ".join(left_out[:20]) + (f" and {len(left_out) - 20} more" if len(left_out) > 20 else "")
+        parts.append(f"(Not sent, too much in one question: {shown}. Ask the developer for them if they matter.)")
     if fresh and req.get("history"):
         turns = "\n\n".join(f"{'Developer' if t.get('role') == 'user' else 'You'}: {t.get('text') or ''}" for t in req["history"][-20:])
         parts.append(f"Earlier in this conversation:\n\n{turns}")

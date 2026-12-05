@@ -139,6 +139,33 @@ export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
       return (await call(`${base}/repository/merge_base?refs[]=${a}&refs[]=${b}`)).id || null;
     },
 
+    /** A comment on the page's merge request at a line of a file's new version, else on the merge request. -> {inline} */
+    async comment({ path, line, body }) {
+      const iid = loc.rest[0] === 'merge_requests' && /^\d+$/.test(loc.rest[1] || '') ? loc.rest[1] : null;
+      if (!iid) throw new Error('Not a merge request page.');
+      const t = writeTokens[site];
+      if (!t) throw needToken('GitLab takes comments from here only with a token.', site, tokenUrl, NEED);
+      const post = async (url, payload) => {
+        const r = await limit(() => fetch(url, { method: 'POST', credentials: 'omit', body: JSON.stringify(payload),
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'PRIVATE-TOKEN': t } }));
+        const json = await r.json().catch(() => null);
+        if (r.status === 401) throw needToken('GitLab refused the token (expired, revoked, or without the api scope).', site, tokenUrl, NEED);
+        const m = typeof json?.message === 'string' ? json.message : json?.message ? JSON.stringify(json.message) : json?.error || '';
+        if (r.status === 403) throw new Error(`GitLab refused the comment${m ? `: ${m}` : ''}`);
+        return { r, m };
+      };
+      if (line) {
+        const mr = await call(`${base}/merge_requests/${iid}`);
+        const d = mr.diff_refs || {};
+        const { r, m } = await post(`${base}/merge_requests/${iid}/discussions`, { body, position: { position_type: 'text', base_sha: d.base_sha, start_sha: d.start_sha, head_sha: d.head_sha, old_path: path, new_path: path, new_line: line } });
+        if (r.ok) return { inline: true };
+        if (r.status !== 400) throw new Error(`GitLab answered ${r.status}${m ? `: ${m}` : ''}`);
+      }
+      const { r, m } = await post(`${base}/merge_requests/${iid}/notes`, { body: `\`${path}${line ? `:${line}` : ''}\`\n\n${body}` });
+      if (!r.ok) throw new Error(`GitLab answered ${r.status}${m ? `: ${m}` : ''}`);
+      return { inline: false };
+    },
+
     async pullRequest() {
       if (loc.rest[0] !== 'merge_requests' || !/^\d+$/.test(loc.rest[1] || '')) return null;
       const m = await call(`${base}/merge_requests/${loc.rest[1]}`);
@@ -154,7 +181,7 @@ export function gitlabHost(loc, { fetch: rawFetch = globalThis.fetch.bind(global
       const list = await call(`${api}/groups/${enc(namespace)}/projects?include_subgroups=true&archived=false&per_page=100`, { top: 2000, missing: true })
         ?? await call(`${api}/users/${enc(namespace)}/projects?per_page=100`, { top: 1000, missing: true }) ?? [];
       return list.map((p) => ({
-        name: p.path, url: p.web_url, defaultBranch: p.default_branch,
+        name: p.path, id: p.path_with_namespace, self: p.path_with_namespace === loc.path, url: p.web_url, defaultBranch: p.default_branch,
         open: () => gitlabHost({ ...loc, path: p.path_with_namespace, rest: [], url: '' }, { fetch: rawFetch, apiOrigin, limit, writeTokens }),
       }));
     },

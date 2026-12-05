@@ -131,8 +131,9 @@ function flowLinks(flow, ctx) {
   const calls = [];
   walkFlow(flow, (p) => { if (p.kind === 'flow-ref') calls.push(p); });
   return [
-    ctx.onTrace || ctx.onImage ? h('div.details-actions',
+    ctx.onTrace || ctx.onImage || ctx.onTest ? h('div.details-actions',
       ctx.onTrace && flow.kind !== 'error-handler' ? h('button', { title: 'Every step as it runs, into the flows it calls, with the variables each sets and reads', onclick: () => ctx.onTrace(flow.name) }, 'Trace') : null,
+      ctx.onTest && flow.kind !== 'error-handler' ? h('button.write-test', { title: 'A starting MUnit test: its calls to other systems mocked, kept with your changes', onclick: (e) => ctx.onTest(flow, e.currentTarget) }, 'MUnit test') : null,
       ctx.onImage ? h('div.seg.image-actions', { title: 'The flow as drawn here, as an image' },
         h('button', { onclick: (e) => ctx.onImage(flow, 'copy', e.currentTarget) }, 'Copy image'),
         h('button', { onclick: (e) => ctx.onImage(flow, 'png', e.currentTarget) }, 'PNG'),

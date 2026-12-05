@@ -22,12 +22,16 @@ const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, 
  * properties}. -> {from (where the word being replaced starts), items: [{label, insert, hint?}]} | null.
  * An insert may hold '|': where the caret goes.
  */
-export function suggestFor(before, data) {
-  // a property key: ${par
+export function suggestFor(before, data, { after = '', force = false } = {}) {
+  // inside a comment or a DataWeave script (CDATA): text, not markup
+  if (before.lastIndexOf('<![CDATA[') > before.lastIndexOf(']]>') || before.lastIndexOf('<!--') > before.lastIndexOf('-->')) return null;
+  // a property key: ${par (its closing brace added unless one follows)
   const prop = /\$\{([\w.\-]*)$/.exec(before);
-  if (prop) return pick(before.length - prop[1].length, prop[1], data.properties.map((k) => ({ label: k, insert: `${k}}`, hint: 'property' })));
+  const closed = /^[\w.\-]*\}/.test(after);
+  if (prop) return pick(before.length - prop[1].length, prop[1], data.properties.map((k) => ({ label: k, insert: closed ? k : `${k}}`, hint: 'property' })));
   const lt = before.lastIndexOf('<');
-  if (lt < 0 || before.lastIndexOf('>') > lt) return null;
+  // a > inside a value (expression="#[a > 1]") does not end the tag
+  if (lt < 0 || before.slice(lt).replace(/"[^"]*"|'[^']*'/g, '').includes('>')) return null;
   const tag = before.slice(lt + 1);
   // the element's name: <logg
   const name = /^([\w:.-]*)$/.exec(tag);
@@ -46,7 +50,8 @@ export function suggestFor(before, data) {
   // an attribute's name, after a space and outside any value
   const quotes = (tag.match(/"/g) || []).length;
   const attr = /\s([\w:.-]*)$/.exec(tag);
-  if (attr && quotes % 2 === 0) {
+  // after a bare space only when asked (Ctrl+Space): else Enter there would take the first attribute
+  if (attr && quotes % 2 === 0 && (attr[1] || force)) {
     const present = new Set([...tag.matchAll(/([\w:.-]+)\s*=/g)].map((m) => m[1]));
     const names = [...new Set([...data.attributes(qname), ...ATTRS])].filter((a) => !present.has(a));
     return pick(before.length - attr[1].length, attr[1], names.map((a) => ({ label: a, insert: `${a}="|"` })));
@@ -111,9 +116,21 @@ export function xmlEditor(opts) {
     sync();
   }
   function sync() {
+    // the textarea's own scrollbars (classic ones take room): the layer behind leaves the same room, or the caret drifts
+    const gutterX = input.offsetWidth - input.clientWidth;
+    const gutterY = input.offsetHeight - input.clientHeight;
+    if (gutterX !== sync.x || gutterY !== sync.y) {
+      sync.x = gutterX;
+      sync.y = gutterY;
+      back.style.paddingRight = `calc(14px + ${gutterX}px)`;
+      back.style.paddingBottom = `calc(8px + ${gutterY}px)`;
+    }
     back.scrollTop = input.scrollTop;
     back.scrollLeft = input.scrollLeft;
   }
+  // typing paints once a frame: a 5,000-line file is highlighted whole, so not on every key of a fast burst
+  let frame = 0;
+  const paintSoon = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; paint(); }); };
 
   // where the caret is drawn, in the box: lines and columns of a fixed-width font
   let cell = null;
@@ -127,7 +144,9 @@ export function xmlEditor(opts) {
     }
     const before = input.value.slice(0, at);
     const line = before.split('\n').length - 1;
-    const col = before.slice(before.lastIndexOf('\n') + 1).replace(/\t/g, '    ').length;
+    // columns with tab stops every 4
+    let col = 0;
+    for (const ch of before.slice(before.lastIndexOf('\n') + 1)) col = ch === '\t' ? col + 4 - (col % 4) : col + 1;
     const cs = getComputedStyle(input);
     return { x: parseFloat(cs.paddingLeft) + col * cell.w - input.scrollLeft, y: parseFloat(cs.paddingTop) + (line + 1) * cell.h - input.scrollTop };
   }
@@ -144,19 +163,19 @@ export function xmlEditor(opts) {
     pop.style.top = `${y + 2}px`;
     pop.children[list.active]?.scrollIntoView({ block: 'nearest' });
   }
-  function suggest() {
+  function suggest(force = false) {
     const at = input.selectionStart;
     if (at !== input.selectionEnd) { list = null; return showList(); }
-    const r = suggestFor(input.value.slice(0, at), opts.data());
+    const r = suggestFor(input.value.slice(0, at), opts.data(), { after: input.value.slice(at, at + 200), force });
     list = r ? { ...r, active: 0 } : null;
     showList();
   }
   // insert at the caret, undoable (execCommand keeps the textarea's own undo history)
-  function insert(text, from = input.selectionStart, to = input.selectionEnd) {
+  // caret: where the caret goes in text (a list item's '|'), else after it
+  function insert(text, from = input.selectionStart, to = input.selectionEnd, caret = -1) {
     input.focus();
     input.setSelectionRange(from, to);
-    const caret = text.indexOf('|');
-    const plain = text.replace('|', '');
+    const plain = text;
     inserting = true;
     const native = document.execCommand('insertText', false, plain);
     inserting = false;
@@ -172,12 +191,15 @@ export function xmlEditor(opts) {
     const { from } = list;
     list = null;
     showList();
-    insert(it.insert, from, input.selectionStart);
+    const at = input.selectionStart;
+    if (at < from) return;   // the caret left the word (Home, a click): nothing taken
+    const caret = it.insert.indexOf('|');
+    insert(it.insert.replace('|', ''), from, at, caret);
   }
 
   function changed() {
     ghost = '';
-    paint();
+    paintSoon();
     opts.onInput(input.value);
     askLater();
   }
@@ -214,6 +236,7 @@ export function xmlEditor(opts) {
   input.addEventListener('click', () => { list = null; showList(); if (ghost) { ghost = ''; paint(); } });
   input.addEventListener('blur', () => { list = null; showList(); });
   input.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;   // an input method's own Enter and arrows
     if (list) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -230,7 +253,7 @@ export function xmlEditor(opts) {
       return insert(g);
     }
     if (e.key === 'Escape' && ghost) { e.preventDefault(); e.stopPropagation(); ghost = ''; return paint(); }
-    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); return insert(unit); }
+    if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); return indent(e.shiftKey); }
     if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
       // the line's indentation, one more after an opening tag
       e.preventDefault();
@@ -241,8 +264,30 @@ export function xmlEditor(opts) {
       if (/<[\w:.-][^>]*[^/]>\s*$/.test(line) && !/<\/[^>]+>\s*$/.test(line)) ind += unit;
       return insert(`\n${ind}`);
     }
-    if (e.key === ' ' && e.ctrlKey) { e.preventDefault(); suggest(); }
+    if (e.key === ' ' && (e.ctrlKey || e.altKey)) { e.preventDefault(); suggest(true); }   // Alt+Space too: Ctrl+Space is macOS's input switch
   });
+  // the caret moved by keys or the mouse: a list or a ghost for where it was goes
+  const moved = () => {
+    if (document.activeElement !== input) return;
+    const at = input.selectionStart;
+    if (list && (at < list.from || at !== input.selectionEnd || /[\s<>"]/.test(input.value.slice(list.from, at)))) { list = null; showList(); }
+    if ((ghost || asking) && at !== ghostAt) { ghost = ''; ghostAt = -1; asking?.abort(); asking = null; thinking.hidden = true; paint(); }
+  };
+  document.addEventListener('selectionchange', moved);
+
+  /** Tab on a selection of lines: each indented one more; Shift+Tab: one less. Without one, Tab is an indent. */
+  function indent(out) {
+    const v = input.value;
+    const s0 = input.selectionStart;
+    const s1 = input.selectionEnd;
+    if (s0 === s1 && !out) return insert(unit);
+    const from = v.lastIndexOf('\n', s0 - 1) + 1;
+    const to = s1 > s0 && v[s1 - 1] === '\n' ? s1 - 1 : (v.indexOf('\n', s1) < 0 ? v.length : v.indexOf('\n', s1));
+    const lines = v.slice(from, to).split('\n');
+    const next = lines.map((l) => (out ? l.replace(new RegExp(`^(${unit === '\t' ? '\\t' : ` {1,${unit.length}}`}|\\t)`), '') : (l ? unit + l : l))).join('\n');
+    insert(next, from, to);
+    input.setSelectionRange(from, from + next.length);
+  }
   aiBox?.addEventListener('change', () => { opts.ai.toggle(aiBox.checked); if (!aiBox.checked) { ghost = ''; paint(); asking?.abort(); thinking.hidden = true; } });
   paint();
 
@@ -252,5 +297,20 @@ export function xmlEditor(opts) {
     value: () => input.value,
     setError(message) { error.hidden = !message; error.textContent = message || ''; },
     setState(text) { state.textContent = text; },
+    /** The text as the store has it now (another feature changed the file): the caret stays where it can. */
+    setText(text) {
+      if (text === input.value) return;
+      const at = Math.min(input.selectionStart, text.length);
+      input.value = text;
+      input.setSelectionRange(at, at);
+      ghost = '';
+      paint();
+    },
+    /** Gone: no request left running, no timer, no listener. */
+    destroy() {
+      clearTimeout(timer);
+      asking?.abort();
+      document.removeEventListener('selectionchange', moved);
+    },
   };
 }
