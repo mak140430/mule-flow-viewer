@@ -18,13 +18,15 @@ function htmlLines(html) {
 
 const lineOf = (node) => +(node?.nodeType === 1 ? node : node?.parentElement)?.closest('.xl')?.dataset.n || 0;
 
-export function xmlPane(source, onLines, history = null) {
+/** onEdit(anchor), when the file can be edited here: an Edit button. */
+export function xmlPane(source, onLines, history = null, onEdit = null) {
   const code = h('div.xml-code.mono', {
     html: htmlLines(highlightXml(source)).map((l, i) => `<div class="xl" data-n="${i + 1}">${l || ' '}</div>`).join(''),
   });
   const scroller = h('div.xml-scroll', code);
   const button = h('button.xml-history', { hidden: true, onclick: () => history.open(shown, button) });
-  const el = h('div.xml-view', scroller, button);
+  const edit = onEdit && h('button.xml-edit-open', { title: 'Edit the XML: kept as a change of a feature branch', onclick: (e) => onEdit(e.currentTarget) }, 'Edit');
+  const el = h('div.xml-view', scroller, button, edit);
   let marked = [];
   let shown = [];
 

@@ -241,3 +241,35 @@ export function createChanges(key, branch = '') {
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
   };
 }
+
+/**
+ * Where the element `node` (parsed from `src`) is in `text`, which may differ from `src` (other changes kept since):
+ * {start, end} | {error}. Found by its own markup, once, outside comments and CDATA.
+ */
+export function locateElement(text, src, node) {
+  const piece = src.slice(node.start, node.end);
+  if (text === src) return { start: node.start, end: node.end };
+  const quoted = [...text.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g)].map((m) => [m.index, m.index + m[0].length]);
+  const at = [];
+  for (let i = text.indexOf(piece); i >= 0; i = text.indexOf(piece, i + 1)) if (!quoted.some(([a, b]) => i >= a && i < b)) at.push(i);
+  if (at.length !== 1) return { error: at.length ? 'This element is in the file more than once: change it in the XML.' : 'This element is not in the file any more.' };
+  return { start: at[0], end: at[0] + piece.length };
+}
+
+/**
+ * `text` without the element `node` (parsed from `src`, which `text` may differ from: other changes kept since):
+ * its lines go when it has them to itself. -> {text} | {error}
+ */
+export function removeElement(text, src, node) {
+  const found = locateElement(text, src, node);
+  if (found.error) return { error: found.error.replace('change it in', 'delete it in') };
+  let { start, end } = found;
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+  let lineEnd = text.indexOf('\n', end);
+  if (lineEnd < 0) lineEnd = text.length;
+  if (!text.slice(lineStart, start).trim() && !text.slice(end, lineEnd).trim()) {
+    start = lineStart;
+    end = Math.min(lineEnd + 1, text.length);
+  }
+  return { text: text.slice(0, start) + text.slice(end) };
+}

@@ -2,7 +2,7 @@
 
 Mule Flow Viewer runs in your browser. It collects nothing and sends nothing to its authors or to anyone else.
 
-**What it reads.** When you click its button (or use its shortcut or context menu), it reads that tab's address, the text you have selected, and the page's header text. It uses them to find the repository, file, lines or pull request the page shows. It reads nothing at any other time and from no other tab.
+**What it reads.** When you click its button (or use its shortcut, its context menu, or the arrow it shows on the right edge of repository pages), it reads that tab's address, the text you have selected, and the page's header text. It uses them to find the repository, file, lines or pull request the page shows. It reads nothing at any other time and from no other tab.
 
 **Where your code comes from and goes.** For Azure DevOps, GitHub, GitLab and Bitbucket, the viewer reads the repository you opened, the shared libraries it uses and, when you ask who uses a library, the other repositories of the same owner, from that host's own API with the sign-in your browser already has; the extension never sees or stores your password. GitHub's API ignores the browser's sign-in, so for GitHub you give it a read-only token: it is kept in this browser's extension storage, sent only to api.github.com, and removed from the setup page. Files, commits and versions it has read are kept in the browser's cache so they need not be read twice. Nothing is sent anywhere else.
 

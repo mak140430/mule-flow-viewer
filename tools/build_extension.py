@@ -7,13 +7,17 @@ and dist/mule-flow-viewer-<version>.zip with both. For publishing:
 
   dist/store/mule-flow-viewer-<version>-chrome-web-store.zip   upload this to the Chrome Web Store (or Edge Add-ons):
       the extension without the manifest "key" (stores assign their own id) and without remote fonts
-  dist/store/mule-flow-viewer-helper-<version>.zip             what store users download for the helper
+  dist/store/mule-flow-viewer-helper-<version>.zip             the helper, published with the GitHub release v<version>
+  dist/store/install-helper.py                                 the one-command installer the setup guide shows: it
+      downloads that helper zip from the release, checks its SHA-256 (written in at build time) and registers it
 
-  python3 tools/build_extension.py [--helper-url URL]   URL: where the helper zip is published (the setup guide links it)
+  python3 tools/build_extension.py
+
+Publish both dist/store helper files as assets of the GitHub release v<version> (the guide links them by that tag).
 
 The viewer, core and icon packs are copied as they are: the same code the dev server serves.
 """
-import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +26,7 @@ import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = "mak140430/mule-flow-viewer"   # where releases are published (extension/setup.js links the same)
 OUT = os.path.join(ROOT, "dist", "mule-flow-viewer")
 
 EXTENSION = [("extension", ""), ("viewer", "viewer"), ("src", "src"), ("icon-packs", "icon-packs"), ("catalog", "catalog")]
@@ -73,7 +78,7 @@ def store_checks(staged, manifest):
         sys.exit("The Chrome Web Store would reject the package:\n  " + "\n  ".join(problems))
 
 
-def store(ext, helper, version, helper_url):
+def store(ext, helper, version):
     """The Web Store package: no "key" (the store assigns the id), fonts from the system (no request to Google)."""
     out = os.path.join(ROOT, "dist", "store")
     if os.path.isdir(out):
@@ -89,18 +94,21 @@ def store(ext, helper, version, helper_url):
         text = open(path, encoding="utf-8").read()
         text = re.sub(r'\s*<link rel="(?:preconnect|stylesheet)" href="https://fonts\.(?:googleapis|gstatic)\.com[^>]*>', "", text)
         open(path, "w", encoding="utf-8").write(text)
-    if helper_url:
-        setup = os.path.join(staged, "setup.js")
-        text = open(setup, encoding="utf-8").read().replace("const HELPER_DOWNLOAD = '';", f"const HELPER_DOWNLOAD = {json.dumps(helper_url)};")
-        open(setup, "w", encoding="utf-8").write(text)
     store_checks(staged, manifest)
     zip_dir(staged, os.path.join(out, f"mule-flow-viewer-{version}-chrome-web-store.zip"))
-    zip_dir(helper, os.path.join(out, f"mule-flow-viewer-helper-{version}.zip"), "mule-flow-viewer-helper")
+    name = f"mule-flow-viewer-helper-{version}.zip"
+    zip_dir(helper, os.path.join(out, name), "mule-flow-viewer-helper")
     shutil.rmtree(staged)
+    # the installer, bound to that zip: its release URL and checksum
+    digest = hashlib.sha256(open(os.path.join(out, name), "rb").read()).hexdigest()
+    text = open(os.path.join(ROOT, "helper", "get.py"), encoding="utf-8").read()
+    text = text.replace("@VERSION@", version).replace("@ZIP_URL@", f"https://github.com/{REPO}/releases/download/v{version}/{name}").replace("@SHA256@", digest)
+    with open(os.path.join(out, "install-helper.py"), "w", encoding="utf-8") as f:
+        f.write(text)
     return out
 
 
-def build(helper_url=""):
+def build():
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
     ext = os.path.join(OUT, "extension")
@@ -114,15 +122,23 @@ def build(helper_url=""):
     with open(os.path.join(OUT, "README.txt"), "w", encoding="utf-8") as f:
         f.write(README)
     version = json.load(open(os.path.join(ext, "manifest.json")))["version"]
+    # a helper run from a source checkout says its own VERSION: kept in step, or the setup page calls it old
+    source = re.search(r'^VERSION = "([^"]*)"', open(os.path.join(ROOT, "helper", "mfv_helper.py"), encoding="utf-8").read(), re.M)
+    if not source or source.group(1) != version:
+        sys.exit(f"helper/mfv_helper.py VERSION is {source.group(1) if source else 'missing'}, the manifest {version}: raise both together")
+    # the helper says the extension's version: the setup page tells an older helper by it
+    path = os.path.join(helper, "mfv_helper.py")
+    text, n = re.subn(r'^VERSION = "[^"]*"', f'VERSION = "{version}"', open(path, encoding="utf-8").read(), count=1, flags=re.M)
+    if n != 1:
+        sys.exit("mfv_helper.py has no VERSION line to stamp")
+    open(path, "w", encoding="utf-8").write(text)
     archive = os.path.join(ROOT, "dist", f"mule-flow-viewer-{version}.zip")
     zip_dir(OUT, archive, "mule-flow-viewer")
-    out = store(ext, helper, version, helper_url)
+    out = store(ext, helper, version)
     print(f"{OUT}\n{archive} ({os.path.getsize(archive) // 1024} KB)")
     for name in sorted(os.listdir(out)):
         print(f"{os.path.join(out, name)} ({os.path.getsize(os.path.join(out, name)) // 1024} KB)")
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--helper-url", default="", help="where the helper zip is published, linked from the setup guide")
-    build(ap.parse_args().helper_url)
+    build()

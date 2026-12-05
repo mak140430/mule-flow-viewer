@@ -4,12 +4,13 @@
 
 import { h } from './dom.js';
 import { entryPoints, outboundCalls, errorsOf, OTHER } from './surface.js';
+import { scenarioFrom, mermaidOf, describeMap } from './service-map.js';
 import { envMatrix } from './env-matrix.js';
 import { compareVersions } from '../adapters/git-host.js';
 import { pickBranch } from './branch-picker.js';
 import { propertyValue } from './details.js';
 
-export const TABS = [['endpoints', 'Entry points'], ['calls', 'Calls'], ['properties', 'Properties'], ['libraries', 'Libraries'], ['commits', 'Commits']];
+export const TABS = [['endpoints', 'Entry points'], ['calls', 'Calls'], ['services', 'Services'], ['properties', 'Properties'], ['libraries', 'Libraries'], ['commits', 'Commits']];
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -18,9 +19,9 @@ const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
  * commits: {branches: () => Promise<{current, default, branches}>, on(branch) -> Promise<{commits, capped}>} | null}
  */
 export function renderOverview(ctx) {
-  const tabs = TABS.filter(([id]) => (id !== 'libraries' || ctx.libraryMap) && (id !== 'commits' || ctx.commits));
+  const tabs = TABS.filter(([id]) => (id !== 'libraries' || ctx.libraryMap) && (id !== 'commits' || ctx.commits) && (id !== 'services' || ctx.services));
   const tab = tabs.some(([id]) => id === ctx.tab) ? ctx.tab : 'endpoints';
-  const body = { endpoints: endpointsTab, calls: callsTab, properties: propertiesTab, libraries: librariesTab, commits: commitsTab }[tab](ctx);
+  const body = { endpoints: endpointsTab, calls: callsTab, services: servicesTab, properties: propertiesTab, libraries: librariesTab, commits: commitsTab }[tab](ctx);
   return h('div.search-view.overview',
     h('div.search-head', h('div.seg.overview-tabs', tabs.map(([id, label]) => h(`button${id === tab ? '.active' : ''}`, { onclick: () => ctx.onTab(id) }, label))),
       body.summary ? h('span.muted', body.summary) : null),
@@ -160,6 +161,76 @@ function propertiesTab(ctx) {
     summary: [plural(m.rows.length, 'key'), missing ? `${missing} missing in some environments` : null, undefinedKeys ? `${undefinedKeys} not defined` : null].filter(Boolean).join(' · '),
     el: [fix.length ? h('label.matrix-filter', only, ` Only the ${plural(fix.length, 'key')} to fix`) : null, h('div.matrix-wrap', table)],
   };
+}
+
+// ------------------------------------------------------------------ the owner's apps as one system
+
+/**
+ * ctx.services(onProgress) -> Promise<{map, here, reaches(app, flow), files(app, flows) -> [{path, text}], urlOf(app)}>
+ * (service-map.js); ctx.renderDiagram(text); ctx.askScenario({files, question}).
+ */
+function servicesTab(ctx) {
+  const status = h('p.muted', 'Reading the owner’s repositories…');
+  const el = h('div.services', status);
+  ctx.services((done, total) => { status.textContent = `Reading the owner’s repositories: ${done} of ${total}…`; }).then((svc) => {
+    const { map, here } = svc;
+    if (!here) return el.replaceChildren(h('p.muted', 'This app is not among the owner’s repositories this view can read.'));
+    let start = null;          // a route of this app, or null: all of them
+    let whole = false;
+    const pick = h('select', { 'aria-label': 'Start from', onchange: () => { start = here.routes[+pick.value] || null; draw(); } },
+      h('option', { value: '' }, 'Every entry point of this app'),
+      here.routes.map((r, i) => h('option', { value: String(i) }, `${r.method} ${r.path}`)));
+    const scope = h('div.seg', ['This app', 'All apps'].map((label, i) => h(`button${i === 0 ? '.active' : ''}`, { onclick: (e) => {
+      whole = i === 1;
+      scope.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === e.currentTarget));
+      pick.disabled = whole;
+      draw();
+    } }, label)));
+    const askBtn = ctx.askScenario ? h('button', { title: 'Ask Claude Code or Codex to explain the scenario, with the flows it goes through in each app' }, 'Ask about it') : null;
+    const view = h('div');
+    const counts = h('span.muted');
+    el.replaceChildren(h('div.services-bar', pick, scope, h('span.spacer'), counts, askBtn), view);
+
+    function scenario() {
+      if (whole) return { edges: map.edges, outside: map.outside };
+      const sc = scenarioFrom(map, here, start, svc.reaches);
+      // who calls this app (into the route picked, or any of its routes)
+      const into = map.edges.filter((e) => e.to === here && (!start || e.route === start) && !sc.edges.includes(e));
+      return { edges: [...into, ...sc.edges], outside: sc.outside };
+    }
+    function draw() {
+      const sc = scenario();
+      const apps = new Set(sc.edges.flatMap((e) => [e.from.name, e.to.name]));
+      counts.textContent = `${plural(apps.size || (sc.outside.length ? 1 : 0), 'app')} · ${plural(sc.edges.length, 'call')} between them · ${plural(sc.outside.length, 'outside system')}`;
+      if (askBtn) askBtn.onclick = () => ask(sc);
+      if (!sc.edges.length && !sc.outside.length) {
+        return view.replaceChildren(h('p.muted', whole ? 'No app of this owner calls another over HTTP that this view can match.' : 'Nothing found calls this app, and it calls no other app or system over HTTP.'));
+      }
+      const row = (e) => h('div.service-edge',
+        h('span', h('a', { href: svc.urlOf(e.from), target: '_blank', rel: 'noopener' }, e.from.name), h('span.muted', ` ${e.call.flow}`)),
+        h('span.muted', ' → '),
+        h('span', h('a', { href: svc.urlOf(e.to), target: '_blank', rel: 'noopener' }, e.to.name), ' ', h('span.mono', `${e.route.method} ${e.route.path}`)),
+        e.sure ? null : h('span.chip', { title: 'Matched by path alone: no host or property names that app' }, 'likely'));
+      view.replaceChildren(
+        ctx.renderDiagram(mermaidOf(sc)),
+        sc.edges.length ? h('section.details-section', h('h3', 'Calls'), sc.edges.map(row)) : null,
+        sc.outside.length ? h('section.details-section', h('h3', 'Outside systems'), sc.outside.map((o) =>
+          h('div.service-edge', h('span', o.from.name), h('span.muted', ' → '), h('span.mono', o.host), h('span.muted', ` ${[...new Set(o.calls.map((c) => `${c.method} ${c.path}`))].slice(0, 3).join(', ')}`)))) : null);
+    }
+    // the flows the scenario goes through in each app, and the map itself, for the model
+    function ask(sc) {
+      const flows = new Map();
+      const add = (app, flow) => { if (!flows.has(app)) flows.set(app, new Set()); for (const f of svc.reaches(app, flow)) flows.get(app).add(f); };
+      for (const r of start && !whole ? [start] : whole ? [] : here.routes) add(here, r.flow);
+      for (const e of sc.edges) { add(e.from, e.call.flow); add(e.to, e.route.flow); }
+      const files = [...flows].flatMap(([app, names]) => svc.files(app, names));
+      files.unshift({ path: 'service-map.md', text: describeMap(sc) });
+      const what = whole ? 'the owner’s apps' : start ? `${start.method} ${start.path} of ${here.name}` : `${here.name}`;
+      ctx.askScenario({ files, question: `Walk through the end-to-end scenario for ${what} across these apps: what each step does, what it calls and where errors go. Draw it as a Mermaid sequence diagram.` });
+    }
+    draw();
+  }, (e) => el.replaceChildren(h('p.muted', `Could not read them: ${e.message}`)));
+  return { el };
 }
 
 // ------------------------------------------------------------------ library versions across the owner's apps

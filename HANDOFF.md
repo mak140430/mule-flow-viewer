@@ -93,6 +93,15 @@
 - Conflict suggestions: `ask.run()` asks the assistant chosen in the Ask window, in a chat of the merge's own (`merge-<source>-<target>-<base>` prefixes). The prompt has the file with every conflict marked, the three sides of the asked conflict, and each branch's commit subjects since they split (`adapter.log`). It wants a "Why:" line plus one fenced block. A block with markers in it is refused. Suggestions persist with the merge's choices (pending ones are not saved).
 - `head.replaceChildren(..., null)` prints "null": filter children first (bit us twice now).
 
+## Branch tasks (branch-task.js)
+
+- `parseBranchTask(text, branches)` reads the question with regexes, not a model: it must say create/make/cut/new … branch and name a `from`. Words are matched against the known branches (exact, then with or without `origin/`; after "latest", the remote's first). Unknown words come back in `unknown`, and the card says so. A question over 400 characters is never a task.
+- Ask's `send()` checks `ctx.branchTask.parse` first. A task turn is `{q, task, answers: {}}`, kept with the chat, left out of `historyFor`. **Ask instead** removes the turn and sends the words with `asQuestion`.
+- Start with a merge: `sessionStorage mfv.task.<project>|<from>|<merge>` = `{name}`, then `mergeInto(from, merge, {list: true})`. Without `list` the merge opens on the canvas and the conflicts list stays closed: the first test failed on this. `renderMergeRoute` finds the task by `mergeNames(s)`, names the push bar's branch after it, and runs `suggestAll` once per merge (`m.autoSuggested`, so going to the result and back does not ask again).
+- The push is the usual merge push: a new branch, a merge commit of `from`'s tip and `merge`'s, and `pushBlock` refuses stable or existing names.
+- Without a merge: a new kept-changes store (`isNew`, `from`, `fromSha`), mapped as the work branch when `from` is stable, then `rev=CHANGES ref=<new>`.
+- Scratch e2e: `edge/branch-task-test.mjs` on a three-branch repo (main, qa, feature/123-qa renaming the same step). `fake_helper.py` answers `merge-*` chats with a "Why:" line plus a block.
+
 ## Pushing and pull requests (phases 3–4)
 
 - Stable branches (`isStableBranch` in edits.js, `STABLE` in git_push.py, and the default branch) never take a push: same regex in both, keep them in step. Keeping a change while on one asks for a feature branch (`chooseWorkBranch`), remembered per view in `sessionStorage mfv.work.<project>|<view>`.
@@ -109,3 +118,62 @@
 - Text view (text-diff.js): builds each file's diff when it nears the screen (IntersectionObserver, 1200px), cuts at 400 lines, and drops the index for one file. "No newline at end of file" shows only under a changed line, or a `-x`/`+x` pair looks identical.
 - Route buttons: every view's `active` state is set before the first early return in `route()`; set after, a view that returned early left the previous one lit.
 
+- Deleting an element (details panel trash button, `deleteElement` in app.js, `removeElement` in edits.js): a kept change like any other. The node's offsets are into the file as drawn; when the work branch's text differs (other kept changes, another branch) the element's exact text must occur once there. Its lines go only when it has them to itself. It does not check that the parent stays valid (an `<otherwise>` left empty fails Mule's validation).
+
+## Side panel width and full screen
+
+- Chrome has no API for the side panel's width and keeps a minimum width for the page beside it: the panel cannot be dragged further. The panel's full-screen button opens the viewer in its own popup window sized to `screen.avail*` (Chrome on macOS ignores `state: 'maximized'` for `windows.create`), then closes the panel.
+- Testing windows through CDP: a `--window-size` flag fixes the size of every new window too, so leave it out when checking window sizes.
+
+## Helper install (helper/get.py → dist/store/install-helper.py)
+
+- One command, shown by the setup page: `curl -fsSL <release>/v<version>/install-helper.py | python3 -` (Windows: `py -c "...exec(urlopen(url).read())"`). The build stamps the version, the helper zip's release URL and its SHA-256 into it, so the two release assets must come from the same build.
+- It unpacks next to `~/.mule-flow-viewer/helper` and swaps it in, then runs install.py. A python.org Python on macOS has no root certificates until "Install Certificates": it falls back to curl.
+- An unpacked extension (`chrome.management.getSelf().installType === 'development'`) shows `python3 helper/install.py` instead. Print with `flush=True` before a subprocess, or piped output comes out of order.
+
+## Edge tab (extension/edge.js)
+
+- A content script on the code hosts the extension already had host access to (Azure DevOps, GitLab, Bitbucket). github.com is an `optional_host_permissions`: a new required host would have Chrome disable the extension for every user until they accepted it. The setup page asks for it; the worker then registers the same script with `scripting.registerContentScripts` (id `edge-github`) and drops it when the permission goes.
+- Clicking the arrow sends `edge-open` to the worker, which runs `openPage(..., {urlOnly: true})` as the button does, and the viewer loads in an iframe of the extension page (`web_accessible_resources`: viewer/index.html and setup.html, on those hosts only). The frame is an extension context: storage.session and chrome.tabs work there.
+- Its UI is in a closed shadow root. An author `display` rule beats the `hidden` attribute: give every hidden-able element a `[hidden] { display: none }` rule (the "Getting the repository…" box squeezed the viewer to half width).
+- Shown on repository pages only (`_git` on Azure DevOps, owner/name elsewhere), checked once a second: the hosts change pages without loading them. The frame stays loaded when closed, and opens again from the page's repository when that changed.
+- Testing: `--host-resolver-rules=MAP dev.azure.com 127.0.0.1:<port>` plus `--ignore-certificate-errors` and tools/mock_azure.py behind TLS; an iframe's `innerWidth` under `Emulation.setDeviceMetricsOverride` is not the frame's width, so check screenshots. The GitHub permission prompt is not tested (it needs a real click).
+
+## Mermaid diagrams in Ask (src/core/diagram.js)
+
+- `viewer/vendor/mermaid.min.js`: the npm package's `dist/mermaid.min.js`, unmodified (mermaid@12.4.1, checked against npm's sha512). It has no `eval`/`new Function`, so it runs under `script-src 'self'`. To update: download the new tarball, verify `dist.integrity`, copy that one file and its LICENSE, and change the version in README and store/listing.md.
+- Loaded by a `<script>` on the first diagram, never before (5.7 MB). `securityLevel: 'strict'`: model output, so labels are sanitized and click handlers dropped.
+- Answers re-render on every streamed piece: a block draws only once closed, and each text+theme is drawn once (cached promise). Not drawable: the plain code block, with Mermaid's error as its tooltip.
+- The system prompt (tools/ai_runner.py) says ```mermaid blocks are drawn; that ships with the helper.
+- Mermaid measures labels in a temporary container under `<body>`, then the svg moves into the answer. Pitfalls found:
+  - A frame with no size yet (edge panel opening, or closed mid-load) measures every label as 0 and the diagram collapses to a dot. `draw()` waits for `innerWidth > 0`, polled (a background page gets no resize events), and a collapsed result is not cached.
+  - The canvas's `.node` / `.node .label` rules (96px wide, 11.5px, line clamp) match Mermaid's own classes. Reset under `svg[id^="mfv-diagram-"]`, not `.md-diagram-view`: the reset must apply where Mermaid measures, too.
+  - `.md { overflow-wrap: anywhere }` wraps labels in the answer but not where they were measured: reset in the svg.
+  - Mermaid 12 wraps flowchart labels at 120px; hosts and paths have no spaces and overflow. `wrappingWidth: 240`.
+- Redrawn when `data-theme` changes (a MutationObserver; the edge frame starts light and switches once it reads the system's theme). Discarded boxes (streaming re-renders) are pruned.
+- PNG: the on-screen svg is cloned with each label's computed text styles inlined (the image has no page CSS), drawn from a `data:` URL (a canvas accepts foreignObject labels that way) at 2x. Fonts are named (`Helvetica Neue`, Arial…), not `system-ui`/Geist: an SVG image knows installed fonts by name only.
+- Tests of the edge frame: a Chrome window behind other windows doesn't lay out the page, so the frame stays 0x0 and screenshots go blank. Run with `--headless=new` for a true picture.
+
+## Services tab and @-tagged repositories (service-map.js, git-host.js ownerApp/ownerApps)
+
+- `ownerApp(name)` reads one repository's Mule XML, property files and pom, cached; `ownerApps` (the Services scan) reads all of them through it, six at a time, so a tagged repo is never read twice.
+- Ask's tagged repos send `tagged-repos-map.md` (not `service-map.md`: the Services hand-off sends that name, and files are de-duplicated by path), then each app's files under `<repo>/…`, 120k characters per app. The helper's total is 600k.
+- `@name` typed in full (without the picker) is tagged when sent, if it is one of the owner's repositories.
+
+## Connectors panel (connector-panel.js, connectors.js) and the tour (tour.js)
+
+- Drops are plain text edits, like deleting a step: `dropConnector` finds the step or flow by its markup (`locateElement` in edits.js, shared with `removeElement`), so it works on a file with other changes kept since it was parsed. In the Changes view the canvas is drawn from the kept text (`project` = `diff.head`), so drops keep working there.
+- Not a place for a step: inside `<error-handler>`, between a router's routes (when/otherwise/route). `dropTarget` refuses those.
+- The catalog has no Maven groupId: `dependencyOf` knows the open-source connectors and modules, else guesses (`-module` → org.mule.modules, else com.mulesoft.connectors) and the panel says it guessed.
+- Insertions go on a line of their own when the neighbour has one, else inline: a pom or file all on one line must stay valid (a one-line `<project>` once got its dependencies before `<project>`; tested now).
+- Visibility: the button shows on canvas views that can take changes (working copy or Changes, a code host with branches); the panel remembers it was open and comes back with the canvas; open, it takes its width from the canvas (`.center.conn-open`).
+- Tour: offered once after a project opens (`mfv.tour` in localStorage); ⌘K "Tour of the viewer" any time. Steps whose element isn't on screen are skipped. No transition on the card: screenshots of it in headless Chrome caught it mid-glide.
+- Browser tests (scratch): conn-test.mjs and tour-test.mjs, same harness as services-test.mjs; run with HEADLESS=1.
+
+## XML editor (xml-editor.js)
+
+- A transparent textarea over a highlighted `<pre>`: both need the same font, size, line height, padding, `tab-size` and `white-space: pre`, or the caret drifts from the text. Ligatures off.
+- Inserts go through `document.execCommand('insertText')` so the textarea's own undo works; it fires `input` itself, so `insert()` guards against a second round of suggestions (`inserting`), then asks again with the caret inside the new quotes (`config-ref="|"` lists configurations).
+- app.js keeps the text 500 ms after typing stops, only when it parses, then draws the Changes view. `renderXml` keeps the editor element while its file and branch are drawn, so focus and the caret survive every redraw.
+- AI suggestions: `ask.run({fast: true, signal})` (Claude: `haiku`, low effort) in a chat of its own, renewed every 8 requests so the conversation stays small; asked 900 ms after typing stops, only at the end of a line. The reply's code fences and any repeat of the line before the caret are dropped. No helper change: it is an ordinary ask.
+- Tests of the edge frame in headless Chrome: the parent page lays out only when asked, so the frame stays 0x0 and focus() does nothing; the scratch tests poll the parent's layout (`layoutTimer`).

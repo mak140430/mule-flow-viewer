@@ -45,11 +45,13 @@ export function renderMergeView(opts) {
       if (open && pushEl && !pushEl.dataset.pushed) { pushEl = null; pushSlot.replaceChildren(); }
     }
     const total = files.filter((f) => f.kind === 'conflict').length;
+    const ready = readySuggestions();
     head.replaceChildren(...[
       h('strong', `${names.source} into ${names.target}`),
       h('span.muted', [`${files.length} ${files.length === 1 ? 'file' : 'files'}`,
         total ? (open ? `${open} of ${total} ${total === 1 ? 'conflict' : 'conflicts'} to resolve` : `${total === 1 ? 'conflict' : 'all conflicts'} resolved`) : 'no conflicts'].join(' · ')),
       h('span.spacer'),
+      ready.length ? h('button.run-button', { onclick: useSuggestions, title: 'Use every suggestion shown; each can still be changed' }, `Use ${ready.length === 1 ? 'the suggestion' : `all ${ready.length} suggestions`}`) : null,
       opts.suggest && open ? h('button', { onclick: suggestAll, title: `Ask ${opts.who?.() || 'Claude Code or Codex'} how to resolve every open conflict, one after another; you still pick each` }, 'Suggest all') : null,
       h('button.run-button', { onclick: opts.onResult, title: `${names.target} as it would be after the merge${open ? `; where a conflict is open, ${names.target}'s version` : ''}` }, 'See the result'),
     ].filter(Boolean));
@@ -162,6 +164,24 @@ export function renderMergeView(opts) {
     change(f, (r) => { r.suggest = { ...r.suggest, [n]: s }; });
   }
 
+  /** Conflicts with a suggestion shown and nothing picked yet: [{f, n, sug}]. */
+  function readySuggestions() {
+    const out = [];
+    for (const f of sorted) {
+      const r = opts.resolutions.get(f.path);
+      for (const [n, sug] of Object.entries(r?.suggest || {})) {
+        if (r.picks?.[n] == null && sug.lines && !sug.pending && !sug.error) out.push({ f, n, sug });
+      }
+    }
+    return out;
+  }
+
+  function useSuggestions() {
+    for (const { f, n, sug } of readySuggestions()) {
+      change(f, (r) => { r.picks = { ...r.picks, [n]: { text: sug.lines.join('\n'), by: sug.by || 'the assistant' } }; });
+    }
+  }
+
   async function suggestAll() {
     for (const f of sorted) {
       if (f.why !== 'text') continue;
@@ -202,6 +222,7 @@ export function renderMergeView(opts) {
   }
 
   paintHead();
+  if (opts.autoSuggest && opts.suggest) setTimeout(suggestAll);
   root.append(head, pushSlot, ...(sorted.length ? sorted.map(paint) : [h('div.empty-state', `${names.source} has nothing ${names.target} does not.`)]));
   return root;
 }

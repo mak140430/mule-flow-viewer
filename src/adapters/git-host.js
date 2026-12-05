@@ -375,6 +375,65 @@ function libraryMapOf(owner) {
   })().catch((e) => { result = null; throw e; }));
 }
 
+/** What the service map and Ask read of an app: Mule XML, property files, the pom (no DataWeave or tests). */
+const APP_FILE = (p) => p === 'pom.xml' || (p.startsWith('src/main/mule/') && p.endsWith('.xml')) || (p.startsWith('src/main/resources/') && /\.(ya?ml|properties)$/.test(p));
+
+/** One of the owner's repositories as an app: {name, url, branch, texts: Map(path -> text)} | null (not a Mule app). */
+async function appFilesOf(owner, r) {
+  const at = await owner.pomOf(r);
+  if (!at) return null;
+  const tree = await (at.rev === r.defaultBranch ? at.other.tree(at.rev, '') : at.rd.tree(at.rev, ''));
+  const files = tree.filter((f) => APP_FILE(f.path));
+  if (!files.some((f) => f.path.startsWith('src/main/mule/'))) return null;
+  const texts = new Map(await Promise.all(files.map(async (f) => [f.path, await at.rd.blob(f.id).catch(() => '')])));
+  return { name: r.name, url: r.url, branch: at.branch, texts };
+}
+
+/** One app by its repository's name, read once (what ownerApps already read is not read again). */
+function ownerAppOf(owner) {
+  const cache = new Map();
+  return (name) => {
+    if (!cache.has(name)) {
+      cache.set(name, (async () => {
+        const r = (await owner.list()).find((x) => x.name === name);
+        return r ? appFilesOf(owner, r) : null;
+      })().catch((e) => { cache.delete(name); throw e; }));
+    }
+    return cache.get(name);
+  };
+}
+
+/**
+ * The owner's Mule apps with the files a service map needs: [{name, url, branch, texts}], read once, six repositories
+ * at a time. onProgress(done, total).
+ */
+function ownerAppsOf(owner, one) {
+  let result = null;
+  const listeners = new Set();
+  return (onProgress) => {
+    if (onProgress) listeners.add(onProgress);
+    return (result ??= (async () => {
+      const list = await owner.list();
+      let done = 0;
+      const out = new Array(list.length).fill(null);
+      let next = 0;
+      const work = async () => {
+        while (next < list.length) {
+          const i = next++;
+          try {
+            out[i] = await one(list[i].name);
+          } catch { /* a repository it cannot read is left out */ } finally {
+            done++;
+            for (const fn of listeners) fn(done, list.length);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(6, list.length) }, work));
+      return out.filter(Boolean);
+    })().catch((e) => { result = null; throw e; }));
+  };
+}
+
 // ------------------------------------------------------------------ the adapter
 
 /**
@@ -390,6 +449,8 @@ export async function gitHostAdapter(host, { url = '', dataweave = async () => n
   const owner = host.repos ? ownerRepos(host, parentPom) : null;
   const usedBy = owner ? usageOf(owner) : null;
   const libraryMap = owner ? libraryMapOf(owner) : null;
+  const ownerApp = owner ? ownerAppOf(owner) : null;
+  const ownerApps = owner ? ownerAppsOf(owner, ownerApp) : null;
   const [refs, pr] = await Promise.all([rd.refs(), host.pullRequest().catch(() => null)]);
   const names = new Set(refs.branches.map((b) => b.name));
   const pageBranch = typeof host.pageBranch === 'function' ? host.pageBranch([...names]) : host.pageBranch;
@@ -629,6 +690,11 @@ export async function gitHostAdapter(host, { url = '', dataweave = async () => n
       usedBy: usedBy ? async (a) => usedBy(a) : undefined,
       // the owner's shared libraries and the version each of its apps uses
       libraryMap: libraryMap || undefined,
+      // the owner's Mule apps, with what the service map reads of each
+      ownerApps: ownerApps || undefined,
+      // one of them by name, and the names of the owner's repositories (for tagging them in Ask)
+      ownerApp: ownerApp || undefined,
+      ownerRepos: owner ? async () => (await owner.list()).map((r) => r.name) : undefined,
       libraryVersions: (g, a) => libs.versions(a),
       at: async (other) => make(other),
       dataweave,

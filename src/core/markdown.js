@@ -41,6 +41,8 @@ function blocks(lines, opts) {
       const lang = m[2].toLowerCase();
       // a change to a file (edit block, see edits.js): the caller draws it, once it has arrived whole
       if (lang === 'edit' && opts.edit && m[3].trim()) out.push(opts.edit(m[3].trim(), body.join('\n'), closed));
+      // a diagram, once it has arrived whole (before, its text)
+      else if (lang === 'mermaid' && opts.diagram && closed) out.push(opts.diagram(body.join('\n'), () => codeBlock(body.join('\n'), lang, opts), opts.copy));
       else out.push(codeBlock(body.join('\n'), lang, opts));
     } else if ((m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line))) {
       out.push(h(`div.md-h.md-h${Math.min(m[1].length, 3)}`, inline(m[2], opts)));

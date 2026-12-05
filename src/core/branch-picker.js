@@ -130,3 +130,11 @@ export async function pickFile(anchor, { paths, extra = [] }) {
   const r = await picker(anchor, { rows, placeholder: 'Find a file', empty: 'No file matches.', first, cls: '.file-pop' });
   return r?.value ?? null;
 }
+
+/** anchor: element to open under; names: the owner's repositories. Resolves with the name picked, or null. */
+export async function pickRepo(anchor, { names }) {
+  const rows = names.map((n) => ({ value: n, text: n, cells: [h('span.branch-item-name', n)] }));
+  const first = (q, r) => r.value.toLowerCase().startsWith(q);
+  const r = await picker(anchor, { rows, placeholder: 'Find a repository', empty: 'No repository matches.', first, cls: '.file-pop' });
+  return r?.value ?? null;
+}

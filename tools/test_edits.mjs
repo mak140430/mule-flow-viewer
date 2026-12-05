@@ -73,5 +73,22 @@ console.log(`git applied ${applied} patches`);
   eq('edit: different changes to one line: conflict', mergeEdit(o, 'a\nY\n', 'a\nZ\n'), { conflict: true });
   eq('rebase: already there', already, { files: { p: 'b\n' }, conflicts: [] });
 }
+{
+  const { removeElement } = await import('../src/core/edits.js');
+  const { parseXml } = await import('../src/core/xml.js');
+  const src = '<flow name="f">\n  <logger level="INFO"\n    message="x"/>\n  <set-payload value="1"/>\n</flow>\n';
+  const { root } = parseXml(src);
+  const logger = root.children.find((c) => c.local === 'logger');
+  const r = removeElement(src, src, logger);
+  eq('remove: whole lines go', r.text, '<flow name="f">\n  <set-payload value="1"/>\n</flow>\n');
+  const other = '<!-- added -->\n' + src;
+  eq('remove: found in a changed text', removeElement(other, src, logger).text, '<!-- added -->\n<flow name="f">\n  <set-payload value="1"/>\n</flow>\n');
+  eq('remove: gone', !!removeElement('<flow/>', src, logger).error, true);
+  eq('remove: not the copy in a comment', removeElement('<!-- was: ' + src.slice(logger.start, logger.end) + ' -->\n' + src, src, logger).text, '<!-- was: ' + src.slice(logger.start, logger.end) + ' -->\n<flow name="f">\n  <set-payload value="1"/>\n</flow>\n');
+  eq('remove: only in a comment', !!removeElement('<!-- ' + src.slice(logger.start, logger.end) + ' --><flow/>', src, logger).error, true);
+  const inline = '<flow name="f"><logger level="INFO"\n    message="x"/><set-payload value="1"/></flow>';
+  const l2 = parseXml(inline).root.children.find((c) => c.local === 'logger');
+  eq('remove: inline', removeElement(inline, inline, l2).text, '<flow name="f"><set-payload value="1"/></flow>');
+}
 console.log(fails ? `${fails} FAILED` : 'all passed');
 process.exitCode = fails ? 1 : 0;
