@@ -5,6 +5,7 @@
 
 import { openPage, DEFAULTS } from './open.js';
 import { readsDirectly } from './src/adapters/remote.js';
+import { HOST_FETCH, serveHostFetch } from './src/core/host-fetch.js';
 
 // the setup guide on install, and once after an update that brings a guide not seen yet
 const GUIDE_VERSION = 1;
@@ -176,6 +177,13 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   if (msg?.type !== 'panel-page' || !own(sender.url || '')) return false;
   panelPage(msg.windowId).then(reply, (e) => reply({ error: 'failed', message: e.message }));
+  return true;
+});
+
+// the viewer in the edge tab asks code hosts through here (host-fetch.js): only the extension's own pages
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  if (msg?.type !== HOST_FETCH || sender.id !== chrome.runtime.id || !own(sender.url || '')) return false;
+  serveHostFetch(msg).then(reply);
   return true;
 });
 
