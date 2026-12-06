@@ -52,8 +52,12 @@ import { parseYaml, parseProperties } from '../src/core/properties.js';
 import { deployProblems, newProblems } from '../src/core/readiness.js';
 import { reviewRequest, parseReview, postBody } from '../src/core/pr-review.js';
 import { parseChore, describeChore, choreBranch, choreEdits } from '../src/core/chores.js';
+import { embeddedInPage, proxiedFetch } from '../src/core/host-fetch.js';
 import { suitePath, testName, testMarkup, newSuite, addToSuite, testNamesIn, withMunit } from '../src/core/munit-gen.js';
 
+// in the edge tab, code hosts are asked through the service worker: Chrome may leave their sign-in cookies out of this
+// frame's own requests (host-fetch.js). Before the guard, so it still checks every request.
+if (embeddedInPage()) globalThis.fetch = proxiedFetch(globalThis.fetch.bind(globalThis), (m) => chrome.runtime.sendMessage(m));
 // before anything takes fetch: secure:: keys and values never leave this computer (secure.js)
 guardSecrets();
 

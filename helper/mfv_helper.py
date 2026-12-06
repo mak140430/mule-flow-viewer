@@ -37,7 +37,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVE = next((p for p in (os.path.join(HERE, "serve.py"), os.path.join(HERE, "..", "tools", "serve.py")) if os.path.isfile(p)), None)
 STATE = os.path.join(os.path.expanduser("~"), ".mule-flow-viewer")
